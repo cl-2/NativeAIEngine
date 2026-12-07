@@ -125,6 +125,21 @@ interface NativeLibModule {
   releaseLocalLlm(): void;
   getRuntimeMemorySnapshot(): string;
   runVoiceLogicRegression(): string;
+  // MindSpore Lite NDK smoke-test APIs. Results are JSON strings.
+  initMindSporeModel(modelPath: string, threadCount?: number, enableFp16?: boolean,
+    backend?: 'cpu' | 'nnrt' | 'auto', nnrtDeviceName?: string): string;
+  getMindSporeNnrtDevices(): string;
+  runVadParity(onnxPath: string, mindSporePath: string): string;
+  runVadPcmParity(onnxPath: string, mindSporePath: string, pcm: ArrayBuffer): string;
+  runVadStabilityAsync(mindSporePath: string, durationMs?: number): Promise<string>;
+  runMindSporeInference(inputValues?: number[], maxOutputValues?: number): string;
+  runMindSporeImageInference(rgba: ArrayBuffer, width: number, height: number,
+    rowStride: number, maxOutputValues?: number): string;
+  runMindSporeImageInferenceAsync(rgba: ArrayBuffer, width: number, height: number,
+    rowStride: number, maxOutputValues?: number): Promise<string>;
+  runFastestDetAsync(rgba: ArrayBuffer, width: number, height: number,
+    rowStride: number, scoreThreshold?: number): Promise<string>;
+  releaseMindSporeModel(): void;
 
   // ========== 硬件加速接口 (MediaCodec HAL) ==========
   // 创建硬件编解码器实例

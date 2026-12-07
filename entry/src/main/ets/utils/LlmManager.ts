@@ -31,6 +31,7 @@ interface LlmModelSource {
   url: string;
   size: number;
   sha256: string;
+  modelId?: string;
 }
 
 interface LlmReadyWaiter {
@@ -64,6 +65,15 @@ const MODEL_SOURCES: LlmModelSource[] = [
     sha256: '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db',
   },
 ];
+// Accept this verified checkpoint during local testing. Keep automatic recovery
+// and in-app downloads on the existing 0.5B sources.
+const EXPERIMENTAL_MODEL: LlmModelSource = {
+  modelId: 'Qwen3.5-4B-Q4_K_M',
+  name: 'Qwen3.5-4B Q4_K_M',
+  url: 'https://huggingface.co/Xylolabs/Qwen3.5-4B-GGUF/resolve/b0ef73336edb5de110c0763cb0658a5788f88712/Qwen3.5-4B-Q4_K_M.gguf',
+  size: 2_909_570_272,
+  sha256: '6c5b2b0aeca5ee9263e8d082c2aeb326969c101f565b957ee5ceb02e65d20f29',
+};
 
 export class LlmManager {
   private static instance: LlmManager;
@@ -135,6 +145,7 @@ export class LlmManager {
   }
 
   private sourceForSize(size: number): LlmModelSource | undefined {
+    if (size === EXPERIMENTAL_MODEL.size) return EXPERIMENTAL_MODEL;
     for (let i: number = 0; i < MODEL_SOURCES.length; i++) {
       if (MODEL_SOURCES[i].size === size) return MODEL_SOURCES[i];
     }
@@ -145,7 +156,9 @@ export class LlmManager {
     try {
       const content: string = fileIo.readTextSync(this.manifestPath);
       const manifest: LlmManifest = JSON.parse(content) as LlmManifest;
-      if (manifest && manifest.schemaVersion === 1 && manifest.modelId === MODEL_ID) {
+      const source: LlmModelSource | undefined = this.sourceForSize(manifest.size);
+      if (source && manifest.schemaVersion === 1 &&
+        manifest.modelId === (source.modelId ?? MODEL_ID) && manifest.sha256 === source.sha256) {
         return manifest;
       }
     } catch (_) {}
@@ -158,7 +171,7 @@ export class LlmManager {
     } catch (_) {}
     const manifest: LlmManifest = {
       schemaVersion: 1,
-      modelId: MODEL_ID,
+      modelId: source.modelId ?? MODEL_ID,
       source: source.name,
       size: source.size,
       sha256: source.sha256,

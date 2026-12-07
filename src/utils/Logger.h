@@ -13,6 +13,7 @@
  */
 
 #include <cstdio>
+#include <cstdarg>
 #include <string>
 
 // ========== 日志级别 ==========
@@ -54,6 +55,24 @@ inline void LogPrintf(LogLevel level, const char* tag, const char* fmt, ...) {
         fprintf(g_logFile, "[%s][%s] %s\n", levelStr[level], tag, buffer);
         fflush(g_logFile);
     }
+}
+
+#define LOG_DEBUG(tag, fmt, ...) LogPrintf(LOG_LEVEL_DEBUG, tag, fmt, ##__VA_ARGS__)
+#define LOG_INFO(tag, fmt, ...)  LogPrintf(LOG_LEVEL_INFO,  tag, fmt, ##__VA_ARGS__)
+#define LOG_WARN(tag, fmt, ...)  LogPrintf(LOG_LEVEL_WARN,  tag, fmt, ##__VA_ARGS__)
+#define LOG_ERROR(tag, fmt, ...) LogPrintf(LOG_LEVEL_ERROR, tag, fmt, ##__VA_ARGS__)
+
+#elif defined(__ANDROID__)
+#include <android/log.h>
+
+inline void LogPrintf(LogLevel level, const char* tag, const char* fmt, ...) {
+    static const int priorities[] = {
+        ANDROID_LOG_DEBUG, ANDROID_LOG_INFO, ANDROID_LOG_WARN, ANDROID_LOG_ERROR
+    };
+    va_list args;
+    va_start(args, fmt);
+    __android_log_vprint(priorities[level], tag, fmt, args);
+    va_end(args);
 }
 
 #define LOG_DEBUG(tag, fmt, ...) LogPrintf(LOG_LEVEL_DEBUG, tag, fmt, ##__VA_ARGS__)

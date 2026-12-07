@@ -94,6 +94,9 @@ export function parseReminderCommand(input: string, nowMs: number = Date.now()):
     numberExpr + '(秒钟?|分钟?|小时)(?:后)?(.*)$');
   const relativeMatch: RegExpMatchArray | null = compact.match(relative);
   if (relativeMatch) {
+    const hasExplicitRelativeIntent: boolean = /^(设置|创建|设|定)/.test(compact) ||
+      compact.indexOf('后') >= 0 || compact.indexOf('提醒') >= 0 || compact.indexOf('计时器') >= 0;
+    if (!hasExplicitRelativeIntent) return emptyCommand();
     const amount: number = parseNumber(relativeMatch[1]);
     const unit: string = relativeMatch[2];
     let seconds: number = amount;

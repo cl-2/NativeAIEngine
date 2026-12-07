@@ -1,6 +1,10 @@
 // MetricsCollector.cpp - 性能指标采集器实现
 #include "MetricsCollector.h"
+#if defined(__ANDROID__)
+#include <android/log.h>
+#else
 #include "hilog/log.h"
+#endif
 #include <fstream>
 #include <algorithm>
 #include <chrono>
@@ -14,6 +18,18 @@
 #define LOG_DOMAIN 0x0000
 #define LOG_TAG "OHOS_Metrics"
 
+#if defined(__ANDROID__)
+#define ENGINE_PUBLIC_FORMAT "%"
+#define ENGINE_LOG_INFO(...) __android_log_print(ANDROID_LOG_INFO, "NativeAIMetrics", __VA_ARGS__)
+#define ENGINE_LOG_WARN(...) __android_log_print(ANDROID_LOG_WARN, "NativeAIMetrics", __VA_ARGS__)
+#define ENGINE_LOG_ERROR(...) __android_log_print(ANDROID_LOG_ERROR, "NativeAIMetrics", __VA_ARGS__)
+#else
+#define ENGINE_PUBLIC_FORMAT "%{public}"
+#define ENGINE_LOG_INFO(...) OH_LOG_INFO(LOG_APP, __VA_ARGS__)
+#define ENGINE_LOG_WARN(...) OH_LOG_WARN(LOG_APP, __VA_ARGS__)
+#define ENGINE_LOG_ERROR(...) OH_LOG_ERROR(LOG_APP, __VA_ARGS__)
+#endif
+
 // ======================== 静态成员初始化 ========================
 std::string MetricsCollector::m_storagePath;
 std::mutex MetricsCollector::m_mutex;
@@ -26,7 +42,7 @@ MetricsCollector::MetricCallback MetricsCollector::m_callback = nullptr;
 
 void MetricsCollector::Init(const std::string& storagePath) {
     m_storagePath = storagePath;
-    OH_LOG_INFO(LOG_APP, "ohos_Metrics MetricsCollector initialized, storage=%{public}s",
+    ENGINE_LOG_INFO("ohos_Metrics MetricsCollector initialized, storage=" ENGINE_PUBLIC_FORMAT "s",
                 storagePath.c_str());
 
     // 尝试加载历史数据
@@ -39,7 +55,7 @@ void MetricsCollector::SetEnabled(bool enabled) {
         m_lastSaveTime.store(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
     }
-    OH_LOG_INFO(LOG_APP, "ohos_Metrics %s", enabled ? "enabled" : "disabled");
+    ENGINE_LOG_INFO("ohos_Metrics %s", enabled ? "enabled" : "disabled");
 }
 
 bool MetricsCollector::IsEnabled() {
@@ -254,7 +270,7 @@ double MetricsCollector::GetLatest(MetricType type) {
 void MetricsCollector::Reset() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_series.clear();
-    OH_LOG_INFO(LOG_APP, "ohos_Metrics all metrics reset");
+    ENGINE_LOG_INFO("ohos_Metrics all metrics reset");
 }
 
 void MetricsCollector::ResetType(MetricType type) {
@@ -270,7 +286,7 @@ void MetricsCollector::SaveToDisk() {
 
     std::ofstream file(m_storagePath, std::ios::binary);
     if (!file.is_open()) {
-        OH_LOG_ERROR(LOG_APP, "ohos_Metrics failed to open for save: %{public}s",
+        ENGINE_LOG_ERROR("ohos_Metrics failed to open for save: " ENGINE_PUBLIC_FORMAT "s",
                      m_storagePath.c_str());
         return;
     }
@@ -304,7 +320,7 @@ void MetricsCollector::SaveToDisk() {
     }
 
     file.close();
-    OH_LOG_INFO(LOG_APP, "ohos_Metrics saved %{public}u metric types to %{public}s",
+    ENGINE_LOG_INFO("ohos_Metrics saved " ENGINE_PUBLIC_FORMAT "u metric types to " ENGINE_PUBLIC_FORMAT "s",
                 typeCount, m_storagePath.c_str());
 }
 
@@ -313,7 +329,7 @@ void MetricsCollector::LoadFromDisk() {
 
     std::ifstream file(m_storagePath, std::ios::binary);
     if (!file.is_open()) {
-        OH_LOG_INFO(LOG_APP, "ohos_Metrics no existing data file (first run)");
+        ENGINE_LOG_INFO("ohos_Metrics no existing data file (first run)");
         return;
     }
 
@@ -322,7 +338,7 @@ void MetricsCollector::LoadFromDisk() {
     file.read(reinterpret_cast<char*>(&magic), sizeof(magic));
     file.read(reinterpret_cast<char*>(&version), sizeof(version));
     if (magic != 0x4D545258 || version != 1) {
-        OH_LOG_WARN(LOG_APP, "ohos_Metrics invalid data file (magic=0x%08x, ver=%u)", magic, version);
+        ENGINE_LOG_WARN("ohos_Metrics invalid data file (magic=0x%08x, ver=%u)", magic, version);
         return;
     }
 
@@ -351,7 +367,7 @@ void MetricsCollector::LoadFromDisk() {
     }
 
     file.close();
-    OH_LOG_INFO(LOG_APP, "ohos_Metrics loaded %{public}u types, %{public}zu points from %{public}s",
+    ENGINE_LOG_INFO("ohos_Metrics loaded " ENGINE_PUBLIC_FORMAT "u types, " ENGINE_PUBLIC_FORMAT "zu points from " ENGINE_PUBLIC_FORMAT "s",
                 typeCount, totalPoints, m_storagePath.c_str());
 }
 

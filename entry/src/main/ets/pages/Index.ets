@@ -15,6 +15,9 @@ import { BenchmarkRunner } from '../utils/BenchmarkRunner';
 import { CryptoManager } from '../utils/CryptoManager';
 import { sanitizeLog } from '../utils/LogSanitizer';
 import { DevMetricsPanel } from './DevMetricsPanel.ets';
+import { VehicleCockpitPanel } from './VehicleCockpitPanel.ets';
+import { VehicleRuntime } from '../vehicle/VehicleRuntime';
+import { VehicleToolController, VehicleToolResult } from '../vehicle/VehicleToolController';
 import {
   ROUTING_LOCAL,
   ROUTING_REMOTE,
@@ -133,6 +136,7 @@ struct Index {
   @State isMemoPanelVisible: boolean = false;
   @State memoItems: MemoRecord[] = [];
   @State isPrivacyPanelVisible: boolean = false;
+  @State isVehiclePanelVisible: boolean = false;
   @State privacyFacts: string[] = [];
   @State privacyPreferences: MemoryPreferenceItem[] = [];
   @State privacyTopics: string[] = [];
@@ -163,6 +167,7 @@ struct Index {
   private localLlmController: LocalLlmRuntimeController = new LocalLlmRuntimeController();
   private llmContext: LlmConversationContext = new LlmConversationContext();
   private localSkillController: LocalSkillController = new LocalSkillController();
+  private vehicleToolController: VehicleToolController = new VehicleToolController();
   private llmSettingsStore?: LlmSettingsStore;
   private personalDataController?: PersonalDataController;
   private llmRequestOrchestrator: LlmRequestOrchestrator = new LlmRequestOrchestrator();
@@ -1126,13 +1131,14 @@ struct Index {
     return '';
   }
 
-  private addLocalSkillExchange(userText: string, response: string, includeUser: boolean = true): void {
+  private addLocalSkillExchange(userText: string, response: string, includeUser: boolean = true,
+    source: string = '本地指令 · 未调用模型'): void {
     if (includeUser) {
       this.chatList.push({ msg: userText, from: 'user' });
       MetricsCollector.recordMessage('user');
     }
     if (response) {
-      this.chatList.push({ msg: response, from: 'assistant', source: '本地指令 · 未调用模型' });
+      this.chatList.push({ msg: response, from: 'assistant', source });
       MetricsCollector.recordMessage('assistant');
     }
     this.uiRefreshKey++;
@@ -1155,6 +1161,34 @@ struct Index {
    */
   private tryHandleLocalSkill(text: string, fromDuplex: boolean): boolean {
     const route: DeterministicSkillRoute = routeDeterministicSkill(text);
+    if (route.domain === 'vehicle') {
+      this.inputText = '';
+      this.logInfo = '正在等待车辆确认…';
+      this.vehicleToolController.execute(route.vehicle, VehicleRuntime.service)
+        .then((result: VehicleToolResult): void => {
+          console.info('OHOS_VEHICLE_TOOL: tool=' + result.tool + ' success=' + result.success +
+            ' status=' + result.status + ' origin=' + (fromDuplex ? 'asr_final' : 'text') +
+            ' backend=' + VehicleRuntime.service.backendName() +
+            ' requestId=' + result.requestId + ' errorCode=' + result.errorCode +
+            ' durationMs=' + result.durationMs + ' text="' + sanitizeLog(text) + '"');
+          this.logInfo = result.response;
+          this.addLocalSkillExchange(text, result.response, true, '本地车控 · 未调用模型');
+          if (fromDuplex) {
+            if (result.response) this.startTts(result.response);
+            nativeLib.notifyDuplexEvent('llm_complete', result.response);
+          }
+        }).catch((error: Error): void => {
+          const response: string = '车控执行异常，请检查车辆网关。';
+          console.error('OHOS_VEHICLE_TOOL: execute failed=' + String(error));
+          this.logInfo = response;
+          this.addLocalSkillExchange(text, response, true, '本地车控 · 未调用模型');
+          if (fromDuplex) {
+            this.startTts(response);
+            nativeLib.notifyDuplexEvent('llm_complete', response);
+          }
+        });
+      return true;
+    }
     if (route.domain === 'reminder') {
       console.info('OHOS_REMINDER: command=' + route.reminder.kind + ' text="' + sanitizeLog(text) + '"');
       this.executeLocalOperation(text, this.localSkillController.executeReminder(route.reminder),
@@ -1972,6 +2006,18 @@ struct Index {
         .width('100%').height('100%')
       }
 
+      // ===== 智能座舱模拟环境 =====
+      if (this.isVehiclePanelVisible) {
+        Stack({ alignContent: Alignment.Center }) {
+          Column()
+            .width('100%').height('100%')
+            .backgroundColor('rgba(0,0,0,0.40)')
+            .onClick((): void => { this.isVehiclePanelVisible = false; })
+          VehicleCockpitPanel({ showPanel: $isVehiclePanelVisible })
+        }
+        .width('100%').height('100%')
+      }
+
       // ===== 开发者模式：悬浮小球（不拦截任何下层交互） =====
       if (this.showDevPanel && !this.devPanelExpanded) {
         Column() {
@@ -2064,6 +2110,23 @@ struct Index {
       .width('90%').padding(12).margin({ top: 10 })
       .backgroundColor('#EEF8F5').borderRadius(12)
       .onClick((): void => this.openPrivacyCenter())
+
+      Row() {
+        Text('◇').fontSize(18).fontColor(PRIMARY_DARK)
+        Column() {
+          Text('智能座舱模拟').fontSize(14).fontColor('#334A45').fontWeight('600')
+          Text('车速、档位、空调、车窗与网络状态').fontSize(10).fontColor('#8A9A96').margin({ top: 2 })
+        }
+        .alignItems(HorizontalAlign.Start).margin({ left: 10 })
+        Blank()
+        Text('›').fontSize(20).fontColor('#8FB0A8')
+      }
+      .width('90%').padding(12).margin({ top: 8 })
+      .backgroundColor('#F2F7FA').borderRadius(12)
+      .onClick((): void => {
+        this.isVehiclePanelVisible = true;
+        this.isSidebarVisible = false;
+      })
 
       // 分隔线
       Divider().height(1).color('#E5E7EB').margin({ top: 16, bottom: 8 }).width('90%')

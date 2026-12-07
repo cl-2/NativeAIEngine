@@ -5,6 +5,8 @@
 
 # 核心引擎源文件
 set(CORE_SOURCES
+    core/AudioInputPipeline.cpp
+    core/EngineFacade.cpp
     core/HttpLlmClient.cpp
     utils/WavWriter.cpp
 )
@@ -29,6 +31,8 @@ endif()
 
 # 头文件 (用于 IDE 索引)
 set(CORE_HEADERS
+    core/AudioInputPipeline.h
+    core/EngineFacade.h
     core/AsrEngine.h
     core/TtsEngine.h
     core/LlmClient.h

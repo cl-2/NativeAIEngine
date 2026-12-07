@@ -44,6 +44,8 @@ static NativeResourceManager* g_nativeResMgr = nullptr;
 #include "llm/LocalLlmEngine.h"
 #include "llm/GgufLlmEngine.h"
 #include "llm/RemoteLlmEngine.h"
+#include "inference/MindSporeLiteRunner.h"
+#include "inference/VadParityRunner.h"
 static AudioStateMachine g_audioStateMachine;
 static AudioStateMachineConfig g_audioStateMachineConfig;
 
@@ -62,6 +64,7 @@ static std::unique_ptr<NoiseSuppressor> g_noiseSuppressor;
 static std::unique_ptr<LlmEngine> g_localLlmEngine;
 // Protects ownership/lifecycle of the process-wide local LLM instance.
 static std::mutex g_localLlmMutex;
+static MindSporeLiteRunner g_mindSporeLiteRunner;
 
 // 性能监控采集器
 #include "metrics/MetricsCollector.h"
@@ -2696,6 +2699,697 @@ static napi_value RunVoiceLogicRegression(napi_env env, napi_callback_info info)
 }
 
 // --- 模块注册 ---
+static nlohmann::json MindSporeResultToJson(const MindSporeRunResult& result)
+{
+    nlohmann::json tensors = nlohmann::json::array();
+    for (const auto& tensor : result.tensors) {
+        tensors.push_back({
+            {"name", tensor.name},
+            {"dataType", tensor.dataType},
+            {"format", tensor.format},
+            {"shape", tensor.shape},
+            {"elementCount", tensor.elementCount},
+            {"dataSize", tensor.dataSize},
+            {"values", tensor.values},
+        });
+    }
+    return {
+        {"success", result.success},
+        {"error", result.error},
+        {"elapsedMs", result.elapsedMs},
+        {"preprocessMs", result.preprocessMs},
+        {"requestedBackend", result.requestedBackend},
+        {"backend", result.backend},
+        {"deviceName", result.deviceName},
+        {"deviceId", std::to_string(result.deviceId)},
+        {"fallbackOccurred", result.fallbackOccurred},
+        {"fallbackReason", result.fallbackReason},
+        {"tensors", tensors},
+    };
+}
+
+static napi_value JsonStringResult(napi_env env, const nlohmann::json& value)
+{
+    const std::string json = value.dump();
+    napi_value result;
+    napi_create_string_utf8(env, json.c_str(), json.size(), &result);
+    return result;
+}
+
+static napi_value InitMindSporeModel(napi_env env, napi_callback_info info)
+{
+    size_t argc = 5;
+    napi_value argv[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 1) {
+        return JsonStringResult(env, {{"success", false}, {"error", "modelPath is required"}});
+    }
+
+    napi_valuetype pathType = napi_undefined;
+    napi_typeof(env, argv[0], &pathType);
+    if (pathType != napi_string) {
+        return JsonStringResult(env, {{"success", false}, {"error", "modelPath must be a string"}});
+    }
+    size_t pathLength = 0;
+    napi_get_value_string_utf8(env, argv[0], nullptr, 0, &pathLength);
+    std::vector<char> pathBuffer(pathLength + 1, '\0');
+    napi_get_value_string_utf8(env, argv[0], pathBuffer.data(), pathBuffer.size(), &pathLength);
+
+    int32_t threadCount = 2;
+    if (argc >= 2) {
+        napi_valuetype threadType = napi_undefined;
+        napi_typeof(env, argv[1], &threadType);
+        if (threadType == napi_number) {
+            napi_get_value_int32(env, argv[1], &threadCount);
+        }
+    }
+    bool enableFp16 = false;
+    if (argc >= 3) {
+        napi_valuetype fp16Type = napi_undefined;
+        napi_typeof(env, argv[2], &fp16Type);
+        if (fp16Type == napi_boolean) {
+            napi_get_value_bool(env, argv[2], &enableFp16);
+        }
+    }
+
+    std::string backend = "cpu";
+    std::string nnrtDeviceName;
+    for (size_t index = 3; index < argc && index < 5; ++index) {
+        napi_valuetype valueType = napi_undefined;
+        napi_typeof(env, argv[index], &valueType);
+        if (valueType != napi_string) {
+            continue;
+        }
+        size_t length = 0;
+        napi_get_value_string_utf8(env, argv[index], nullptr, 0, &length);
+        std::vector<char> value(length + 1, '\0');
+        napi_get_value_string_utf8(env, argv[index], value.data(), value.size(), &length);
+        if (index == 3) backend = value.data();
+        if (index == 4) nnrtDeviceName = value.data();
+    }
+
+    auto result = g_mindSporeLiteRunner.Init(pathBuffer.data(), threadCount, enableFp16, backend, nnrtDeviceName);
+    OH_LOG_INFO(LOG_APP, "MindSpore model build success=%{public}d elapsed=%{public}.2fms",
+        result.success, result.elapsedMs);
+    return JsonStringResult(env, MindSporeResultToJson(result));
+}
+
+static napi_value GetMindSporeNnrtDevices(napi_env env, napi_callback_info info)
+{
+    (void)info;
+    nlohmann::json devices = nlohmann::json::array();
+    for (const auto& device : MindSporeLiteRunner::GetNnrtDevices()) {
+        devices.push_back({{"id", std::to_string(device.id)}, {"type", device.type}, {"name", device.name}});
+    }
+    return JsonStringResult(env, {{"success", true}, {"devices", devices}});
+}
+
+static nlohmann::json VadParityResultToJson(const VadParityResult& result)
+{
+    return {
+        {"success", result.success}, {"error", result.error},
+        {"frameCount", result.frameCount}, {"sampleCount", result.sampleCount},
+        {"audioDurationMs", result.audioDurationMs}, {"decisionMatches", result.decisionMatches},
+        {"ortSpeechFrames", result.ortSpeechFrames},
+        {"mindSporeSpeechFrames", result.mindSporeSpeechFrames},
+        {"ortBuildMs", result.ortBuildMs}, {"mindSporeBuildMs", result.mindSporeBuildMs},
+        {"ortAverageMs", result.ortAverageMs}, {"mindSporeAverageMs", result.mindSporeAverageMs},
+        {"maxProbabilityDifference", result.maxProbabilityDifference},
+        {"meanProbabilityDifference", result.meanProbabilityDifference},
+        {"maxStateDifference", result.maxStateDifference},
+        {"nnrtAttempted", result.nnrtAttempted}, {"nnrtSuccess", result.nnrtSuccess},
+        {"nnrtError", result.nnrtError}, {"nnrtDeviceName", result.nnrtDeviceName},
+        {"nnrtBuildMs", result.nnrtBuildMs}, {"nnrtAverageMs", result.nnrtAverageMs},
+        {"nnrtDecisionMatches", result.nnrtDecisionMatches},
+        {"nnrtMaxProbabilityDifference", result.nnrtMaxProbabilityDifference},
+        {"nnrtMaxStateDifference", result.nnrtMaxStateDifference},
+        {"fallbackAttempted", result.fallbackAttempted},
+        {"fallbackSuccess", result.fallbackSuccess},
+        {"fallbackBackend", result.fallbackBackend},
+        {"fallbackOccurred", result.fallbackOccurred},
+        {"fallbackReason", result.fallbackReason},
+        {"fallbackBuildMs", result.fallbackBuildMs},
+        {"fallbackAverageMs", result.fallbackAverageMs},
+        {"fallbackDecisionMatches", result.fallbackDecisionMatches},
+        {"fallbackMaxProbabilityDifference", result.fallbackMaxProbabilityDifference},
+        {"fallbackMaxStateDifference", result.fallbackMaxStateDifference},
+        {"ortProbabilities", result.ortProbabilities},
+        {"mindSporeProbabilities", result.mindSporeProbabilities},
+    };
+}
+
+static nlohmann::json VadStabilityResultToJson(const VadStabilityResult& result)
+{
+    return {
+        {"success", result.success}, {"error", result.error},
+        {"requestedDurationMs", result.requestedDurationMs},
+        {"actualDurationMs", result.actualDurationMs},
+        {"initCalls", result.initCalls}, {"buildAttempts", result.buildAttempts},
+        {"initElapsedMs", result.initElapsedMs}, {"backend", result.backend},
+        {"fallbackOccurred", result.fallbackOccurred}, {"fallbackReason", result.fallbackReason},
+        {"iterations", result.iterations}, {"completedCycles", result.completedCycles},
+        {"outputChecks", result.outputChecks}, {"outputMismatches", result.outputMismatches},
+        {"maxRepeatDifference", result.maxRepeatDifference},
+        {"averageMs", result.averageMs}, {"p95Ms", result.p95Ms}, {"p99Ms", result.p99Ms},
+        {"firstWindowAverageMs", result.firstWindowAverageMs},
+        {"lastWindowAverageMs", result.lastWindowAverageMs}, {"driftPercent", result.driftPercent},
+        {"rssBeforeMb", result.rssBeforeMb}, {"rssLoadedMb", result.rssLoadedMb},
+        {"rssPeakMb", result.rssPeakMb}, {"rssAfterReleaseMb", result.rssAfterReleaseMb},
+    };
+}
+
+static napi_value RunVadParity(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 2) {
+        return JsonStringResult(env, {{"success", false}, {"error", "onnxPath and mindSporePath are required"}});
+    }
+    std::string paths[2];
+    for (size_t index = 0; index < 2; ++index) {
+        napi_valuetype type = napi_undefined;
+        napi_typeof(env, argv[index], &type);
+        if (type != napi_string) {
+            return JsonStringResult(env, {{"success", false}, {"error", "model paths must be strings"}});
+        }
+        size_t length = 0;
+        napi_get_value_string_utf8(env, argv[index], nullptr, 0, &length);
+        std::vector<char> value(length + 1, '\0');
+        napi_get_value_string_utf8(env, argv[index], value.data(), value.size(), &length);
+        paths[index] = value.data();
+    }
+    const VadParityResult result = VadParityRunner::Run(paths[0], paths[1]);
+    return JsonStringResult(env, VadParityResultToJson(result));
+}
+
+static napi_value RunVadPcmParity(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 3) {
+        return JsonStringResult(env,
+            {{"success", false}, {"error", "onnxPath, mindSporePath and PCM are required"}});
+    }
+    std::string paths[2];
+    for (size_t index = 0; index < 2; ++index) {
+        napi_valuetype type = napi_undefined;
+        napi_typeof(env, argv[index], &type);
+        if (type != napi_string) {
+            return JsonStringResult(env, {{"success", false}, {"error", "model paths must be strings"}});
+        }
+        size_t length = 0;
+        napi_get_value_string_utf8(env, argv[index], nullptr, 0, &length);
+        std::vector<char> value(length + 1, '\0');
+        napi_get_value_string_utf8(env, argv[index], value.data(), value.size(), &length);
+        paths[index] = value.data();
+    }
+    bool isArrayBuffer = false;
+    napi_is_arraybuffer(env, argv[2], &isArrayBuffer);
+    if (!isArrayBuffer) {
+        return JsonStringResult(env, {{"success", false}, {"error", "PCM must be an ArrayBuffer"}});
+    }
+    void* pcm = nullptr;
+    size_t byteLength = 0;
+    if (napi_get_arraybuffer_info(env, argv[2], &pcm, &byteLength) != napi_ok ||
+        pcm == nullptr || byteLength < sizeof(int16_t)) {
+        return JsonStringResult(env, {{"success", false}, {"error", "PCM buffer is empty"}});
+    }
+    const VadParityResult result = VadParityRunner::Run(paths[0], paths[1], 0,
+        static_cast<const int16_t*>(pcm), byteLength / sizeof(int16_t), false);
+    return JsonStringResult(env, VadParityResultToJson(result));
+}
+
+struct VadStabilityAsyncWork {
+    napi_deferred deferred = nullptr;
+    napi_async_work work = nullptr;
+    std::string modelPath;
+    int32_t durationMs = 30000;
+    VadStabilityResult result;
+};
+
+static void ExecuteVadStability(napi_env env, void* data)
+{
+    (void)env;
+    auto* task = static_cast<VadStabilityAsyncWork*>(data);
+    task->result = VadParityRunner::RunStability(task->modelPath, task->durationMs);
+}
+
+static void CompleteVadStability(napi_env env, napi_status status, void* data)
+{
+    auto* task = static_cast<VadStabilityAsyncWork*>(data);
+    if (status != napi_ok) {
+        task->result.success = false;
+        task->result.error = "VAD stability async work failed";
+    }
+    napi_value value = JsonStringResult(env, VadStabilityResultToJson(task->result));
+    napi_resolve_deferred(env, task->deferred, value);
+    napi_delete_async_work(env, task->work);
+    delete task;
+}
+
+static napi_value RunVadStabilityAsync(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 1) {
+        napi_throw_type_error(env, nullptr, "mindSporePath is required");
+        return nullptr;
+    }
+    size_t length = 0;
+    if (napi_get_value_string_utf8(env, argv[0], nullptr, 0, &length) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "mindSporePath must be a string");
+        return nullptr;
+    }
+    auto* task = new VadStabilityAsyncWork();
+    std::vector<char> path(length + 1, '\0');
+    napi_get_value_string_utf8(env, argv[0], path.data(), path.size(), &length);
+    task->modelPath = path.data();
+    if (argc >= 2 && napi_get_value_int32(env, argv[1], &task->durationMs) != napi_ok) {
+        delete task;
+        napi_throw_type_error(env, nullptr, "durationMs must be a number");
+        return nullptr;
+    }
+    napi_value promise;
+    if (napi_create_promise(env, &task->deferred, &promise) != napi_ok) {
+        delete task;
+        napi_throw_error(env, nullptr, "failed to create VAD stability promise");
+        return nullptr;
+    }
+    napi_value resourceName;
+    napi_create_string_utf8(env, "VadStability", NAPI_AUTO_LENGTH, &resourceName);
+    if (napi_create_async_work(env, nullptr, resourceName, ExecuteVadStability,
+        CompleteVadStability, task, &task->work) != napi_ok ||
+        napi_queue_async_work(env, task->work) != napi_ok) {
+        napi_value error;
+        napi_create_string_utf8(env, "failed to queue VAD stability test", NAPI_AUTO_LENGTH, &error);
+        napi_reject_deferred(env, task->deferred, error);
+        if (task->work != nullptr) napi_delete_async_work(env, task->work);
+        delete task;
+    }
+    return promise;
+}
+
+static napi_value RunMindSporeInference(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+
+    std::vector<double> inputValues;
+    if (argc >= 1) {
+        bool isArray = false;
+        napi_is_array(env, argv[0], &isArray);
+        if (isArray) {
+            uint32_t length = 0;
+            napi_get_array_length(env, argv[0], &length);
+            constexpr uint32_t kMaxInputValues = 4096;
+            length = std::min(length, kMaxInputValues);
+            inputValues.reserve(length);
+            for (uint32_t i = 0; i < length; ++i) {
+                napi_value item;
+                napi_get_element(env, argv[0], i, &item);
+                double value = 0.0;
+                if (napi_get_value_double(env, item, &value) == napi_ok && std::isfinite(value)) {
+                    inputValues.push_back(value);
+                }
+            }
+        }
+    }
+
+    int32_t maxOutputValues = 16;
+    if (argc >= 2) {
+        napi_valuetype limitType = napi_undefined;
+        napi_typeof(env, argv[1], &limitType);
+        if (limitType == napi_number) {
+            napi_get_value_int32(env, argv[1], &maxOutputValues);
+        }
+    }
+    // Keep the bridge bounded, but allow validation code to inspect a complete
+    // classifier output (MobileNetV2 has 1001 scores) instead of only a prefix.
+    constexpr int32_t kMaxOutputValues = 4096;
+    maxOutputValues = std::max(0, std::min(maxOutputValues, kMaxOutputValues));
+
+    auto result = g_mindSporeLiteRunner.Predict(inputValues, static_cast<size_t>(maxOutputValues));
+    OH_LOG_INFO(LOG_APP, "MindSpore predict success=%{public}d elapsed=%{public}.2fms",
+        result.success, result.elapsedMs);
+    return JsonStringResult(env, MindSporeResultToJson(result));
+}
+
+static napi_value ReleaseMindSporeModel(napi_env env, napi_callback_info info)
+{
+    (void)info;
+    g_mindSporeLiteRunner.Release();
+    napi_value result;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
+static napi_value RunMindSporeImageInference(napi_env env, napi_callback_info info)
+{
+    size_t argc = 5;
+    napi_value argv[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 4) {
+        return JsonStringResult(env,
+            {{"success", false}, {"error", "rgba, width, height and rowStride are required"}});
+    }
+
+    bool isArrayBuffer = false;
+    napi_is_arraybuffer(env, argv[0], &isArrayBuffer);
+    if (!isArrayBuffer) {
+        return JsonStringResult(env, {{"success", false}, {"error", "rgba must be an ArrayBuffer"}});
+    }
+    void* rgba = nullptr;
+    size_t dataSize = 0;
+    if (napi_get_arraybuffer_info(env, argv[0], &rgba, &dataSize) != napi_ok) {
+        return JsonStringResult(env, {{"success", false}, {"error", "failed to read RGBA ArrayBuffer"}});
+    }
+
+    int32_t width = 0;
+    int32_t height = 0;
+    int32_t rowStride = 0;
+    if (napi_get_value_int32(env, argv[1], &width) != napi_ok ||
+        napi_get_value_int32(env, argv[2], &height) != napi_ok ||
+        napi_get_value_int32(env, argv[3], &rowStride) != napi_ok) {
+        return JsonStringResult(env, {{"success", false}, {"error", "invalid image dimensions"}});
+    }
+
+    int32_t maxOutputValues = 4096;
+    if (argc >= 5 && napi_get_value_int32(env, argv[4], &maxOutputValues) != napi_ok) {
+        return JsonStringResult(env, {{"success", false}, {"error", "invalid output value limit"}});
+    }
+    constexpr int32_t kMaxOutputValues = 4096;
+    maxOutputValues = std::max(0, std::min(maxOutputValues, kMaxOutputValues));
+    auto result = g_mindSporeLiteRunner.PredictRgba(static_cast<const uint8_t*>(rgba), dataSize,
+        width, height, rowStride, static_cast<size_t>(maxOutputValues));
+    return JsonStringResult(env, MindSporeResultToJson(result));
+}
+
+struct MindSporeImageAsyncWork {
+    napi_deferred deferred = nullptr;
+    napi_async_work work = nullptr;
+    std::vector<uint8_t> rgba;
+    int32_t width = 0;
+    int32_t height = 0;
+    int32_t rowStride = 0;
+    size_t maxOutputValues = 0;
+    MindSporeRunResult result;
+};
+
+static void ExecuteMindSporeImageInference(napi_env env, void* data)
+{
+    (void)env;
+    auto* task = static_cast<MindSporeImageAsyncWork*>(data);
+    task->result = g_mindSporeLiteRunner.PredictRgba(task->rgba.data(), task->rgba.size(),
+        task->width, task->height, task->rowStride, task->maxOutputValues);
+}
+
+static void CompleteMindSporeImageInference(napi_env env, napi_status status, void* data)
+{
+    auto* task = static_cast<MindSporeImageAsyncWork*>(data);
+    if (status != napi_ok) {
+        task->result.success = false;
+        task->result.error = "MindSpore async work failed";
+    }
+    napi_value value = JsonStringResult(env, MindSporeResultToJson(task->result));
+    napi_resolve_deferred(env, task->deferred, value);
+    napi_delete_async_work(env, task->work);
+    delete task;
+}
+
+// The synchronous API is useful for short smoke tests. Sustained or production
+// inference must leave the ArkTS event loop, otherwise the UI watchdog can report
+// THREAD_BLOCK_6S even when each individual Predict call is fast.
+static napi_value RunMindSporeImageInferenceAsync(napi_env env, napi_callback_info info)
+{
+    size_t argc = 5;
+    napi_value argv[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 4) {
+        napi_throw_type_error(env, nullptr, "rgba, width, height and rowStride are required");
+        return nullptr;
+    }
+
+    bool isArrayBuffer = false;
+    napi_is_arraybuffer(env, argv[0], &isArrayBuffer);
+    if (!isArrayBuffer) {
+        napi_throw_type_error(env, nullptr, "rgba must be an ArrayBuffer");
+        return nullptr;
+    }
+    void* rgba = nullptr;
+    size_t dataSize = 0;
+    if (napi_get_arraybuffer_info(env, argv[0], &rgba, &dataSize) != napi_ok) {
+        napi_throw_error(env, nullptr, "failed to read RGBA ArrayBuffer");
+        return nullptr;
+    }
+
+    auto* task = new MindSporeImageAsyncWork();
+    if (napi_get_value_int32(env, argv[1], &task->width) != napi_ok ||
+        napi_get_value_int32(env, argv[2], &task->height) != napi_ok ||
+        napi_get_value_int32(env, argv[3], &task->rowStride) != napi_ok) {
+        delete task;
+        napi_throw_type_error(env, nullptr, "invalid image dimensions");
+        return nullptr;
+    }
+
+    int32_t maxOutputValues = 4096;
+    if (argc >= 5 && napi_get_value_int32(env, argv[4], &maxOutputValues) != napi_ok) {
+        delete task;
+        napi_throw_type_error(env, nullptr, "invalid output value limit");
+        return nullptr;
+    }
+    constexpr int32_t kMaxOutputValues = 4096;
+    task->maxOutputValues = static_cast<size_t>(std::max(0, std::min(maxOutputValues, kMaxOutputValues)));
+    task->rgba.assign(static_cast<const uint8_t*>(rgba), static_cast<const uint8_t*>(rgba) + dataSize);
+
+    napi_value promise;
+    if (napi_create_promise(env, &task->deferred, &promise) != napi_ok) {
+        delete task;
+        napi_throw_error(env, nullptr, "failed to create inference promise");
+        return nullptr;
+    }
+    napi_value resourceName;
+    napi_create_string_utf8(env, "MindSporeImageInference", NAPI_AUTO_LENGTH, &resourceName);
+    if (napi_create_async_work(env, nullptr, resourceName, ExecuteMindSporeImageInference,
+        CompleteMindSporeImageInference, task, &task->work) != napi_ok ||
+        napi_queue_async_work(env, task->work) != napi_ok) {
+        napi_value error;
+        napi_create_string_utf8(env, "failed to queue MindSpore inference", NAPI_AUTO_LENGTH, &error);
+        napi_reject_deferred(env, task->deferred, error);
+        if (task->work != nullptr) napi_delete_async_work(env, task->work);
+        delete task;
+    }
+    return promise;
+}
+
+struct FastestDetBox {
+    int32_t classId = -1;
+    double score = 0.0;
+    double left = 0.0;
+    double top = 0.0;
+    double right = 0.0;
+    double bottom = 0.0;
+};
+
+static double DetectionIou(const FastestDetBox& left, const FastestDetBox& right)
+{
+    const double intersectionWidth = std::max(0.0, std::min(left.right, right.right) -
+        std::max(left.left, right.left));
+    const double intersectionHeight = std::max(0.0, std::min(left.bottom, right.bottom) -
+        std::max(left.top, right.top));
+    const double intersection = intersectionWidth * intersectionHeight;
+    const double leftArea = std::max(0.0, left.right - left.left) *
+        std::max(0.0, left.bottom - left.top);
+    const double rightArea = std::max(0.0, right.right - right.left) *
+        std::max(0.0, right.bottom - right.top);
+    const double unionArea = leftArea + rightArea - intersection;
+    return unionArea > 0.0 ? intersection / unionArea : 0.0;
+}
+
+static std::vector<FastestDetBox> DecodeFastestDet(const MindSporeRunResult& run,
+    int32_t imageWidth, int32_t imageHeight, double scoreThreshold)
+{
+    constexpr int32_t kGrid = 22;
+    constexpr int32_t kClassCount = 80;
+    constexpr int32_t kChannels = 85;
+    constexpr int32_t kGridArea = kGrid * kGrid;
+    std::vector<FastestDetBox> candidates;
+    if (!run.success || run.tensors.empty()) return candidates;
+    const auto& values = run.tensors.front().values;
+    if (values.size() < static_cast<size_t>(kChannels * kGridArea)) return candidates;
+    const int format = run.tensors.front().format;
+    const auto valueAt = [&values, format](int32_t channel, int32_t y, int32_t x) {
+        const size_t pixel = static_cast<size_t>(y) * kGrid + x;
+        size_t index = static_cast<size_t>(channel) * kGridArea + pixel;
+        if (format == OH_AI_FORMAT_NHWC) {
+            index = pixel * kChannels + channel;
+        } else if (format == OH_AI_FORMAT_NHWC4) {
+            constexpr size_t kPaddedChannels = 88;
+            index = pixel * kPaddedChannels + channel;
+        } else if (format == OH_AI_FORMAT_NC4HW4) {
+            index = (static_cast<size_t>(channel / 4) * kGridArea + pixel) * 4U + channel % 4;
+        }
+        return values[index];
+    };
+    for (int32_t y = 0; y < kGrid; ++y) {
+        for (int32_t x = 0; x < kGrid; ++x) {
+            int32_t bestClass = 0;
+            double bestClassScore = valueAt(5, y, x);
+            for (int32_t classId = 1; classId < kClassCount; ++classId) {
+                const double classScore = valueAt(5 + classId, y, x);
+                if (classScore > bestClassScore) {
+                    bestClassScore = classScore;
+                    bestClass = classId;
+                }
+            }
+            const double objectness = std::max(0.0, valueAt(0, y, x));
+            const double score = std::pow(objectness, 0.6) *
+                std::pow(std::max(0.0, bestClassScore), 0.4);
+            if (!std::isfinite(score) || score < scoreThreshold) continue;
+            const double boxWidth = 1.0 / (1.0 + std::exp(-valueAt(3, y, x)));
+            const double boxHeight = 1.0 / (1.0 + std::exp(-valueAt(4, y, x)));
+            const double centerX = (std::tanh(valueAt(1, y, x)) + x) / kGrid;
+            const double centerY = (std::tanh(valueAt(2, y, x)) + y) / kGrid;
+            FastestDetBox box;
+            box.classId = bestClass;
+            box.score = score;
+            box.left = std::max(0.0, (centerX - boxWidth * 0.5) * imageWidth);
+            box.top = std::max(0.0, (centerY - boxHeight * 0.5) * imageHeight);
+            box.right = std::min(static_cast<double>(imageWidth),
+                (centerX + boxWidth * 0.5) * imageWidth);
+            box.bottom = std::min(static_cast<double>(imageHeight),
+                (centerY + boxHeight * 0.5) * imageHeight);
+            candidates.push_back(box);
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const auto& left, const auto& right) {
+        return left.score > right.score;
+    });
+    std::vector<FastestDetBox> kept;
+    kept.reserve(std::min<size_t>(candidates.size(), 100));
+    for (const auto& candidate : candidates) {
+        bool suppressed = false;
+        for (const auto& accepted : kept) {
+            if (candidate.classId == accepted.classId && DetectionIou(candidate, accepted) > 0.45) {
+                suppressed = true;
+                break;
+            }
+        }
+        if (!suppressed) {
+            kept.push_back(candidate);
+            if (kept.size() == 100) break;
+        }
+    }
+    return kept;
+}
+
+struct FastestDetAsyncWork : MindSporeImageAsyncWork {
+    double scoreThreshold = 0.25;
+    std::vector<FastestDetBox> detections;
+};
+
+static void ExecuteFastestDet(napi_env env, void* data)
+{
+    (void)env;
+    auto* task = static_cast<FastestDetAsyncWork*>(data);
+    constexpr size_t kOutputElements = 88U * 22U * 22U;
+    task->result = g_mindSporeLiteRunner.PredictRgba(task->rgba.data(), task->rgba.size(),
+        task->width, task->height, task->rowStride, kOutputElements);
+    task->detections = DecodeFastestDet(task->result, task->width, task->height, task->scoreThreshold);
+    if (task->result.success && task->result.tensors.size() > 0 && task->result.tensors[0].values.empty()) {
+        task->result.success = false;
+        task->result.error = "FastestDet output is unavailable";
+    }
+}
+
+static void CompleteFastestDet(napi_env env, napi_status status, void* data)
+{
+    auto* task = static_cast<FastestDetAsyncWork*>(data);
+    if (status != napi_ok) {
+        task->result.success = false;
+        task->result.error = "FastestDet async work failed";
+    }
+    nlohmann::json value = MindSporeResultToJson(task->result);
+    nlohmann::json tensorMetadata = nlohmann::json::array();
+    for (const auto& tensor : task->result.tensors) {
+        tensorMetadata.push_back({
+            {"name", tensor.name}, {"dataType", tensor.dataType}, {"format", tensor.format},
+            {"shape", tensor.shape}, {"elementCount", tensor.elementCount},
+            {"dataSize", tensor.dataSize}, {"values", nlohmann::json::array()}
+        });
+    }
+    value["tensors"] = tensorMetadata;
+    value["detections"] = nlohmann::json::array();
+    for (const auto& box : task->detections) {
+        value["detections"].push_back({
+            {"classId", box.classId}, {"score", box.score},
+            {"left", box.left}, {"top", box.top},
+            {"right", box.right}, {"bottom", box.bottom}
+        });
+    }
+    napi_value result = JsonStringResult(env, value);
+    napi_resolve_deferred(env, task->deferred, result);
+    napi_delete_async_work(env, task->work);
+    delete task;
+}
+
+static napi_value RunFastestDetAsync(napi_env env, napi_callback_info info)
+{
+    size_t argc = 5;
+    napi_value argv[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    if (argc < 4) {
+        napi_throw_type_error(env, nullptr, "rgba, width, height and rowStride are required");
+        return nullptr;
+    }
+    bool isArrayBuffer = false;
+    napi_is_arraybuffer(env, argv[0], &isArrayBuffer);
+    if (!isArrayBuffer) {
+        napi_throw_type_error(env, nullptr, "rgba must be an ArrayBuffer");
+        return nullptr;
+    }
+    void* rgba = nullptr;
+    size_t dataSize = 0;
+    if (napi_get_arraybuffer_info(env, argv[0], &rgba, &dataSize) != napi_ok) {
+        napi_throw_error(env, nullptr, "failed to read RGBA ArrayBuffer");
+        return nullptr;
+    }
+    auto* task = new FastestDetAsyncWork();
+    if (napi_get_value_int32(env, argv[1], &task->width) != napi_ok ||
+        napi_get_value_int32(env, argv[2], &task->height) != napi_ok ||
+        napi_get_value_int32(env, argv[3], &task->rowStride) != napi_ok) {
+        delete task;
+        napi_throw_type_error(env, nullptr, "invalid image dimensions");
+        return nullptr;
+    }
+    if (argc >= 5) {
+        napi_get_value_double(env, argv[4], &task->scoreThreshold);
+    }
+    task->scoreThreshold = std::max(0.01, std::min(task->scoreThreshold, 0.99));
+    task->rgba.assign(static_cast<const uint8_t*>(rgba), static_cast<const uint8_t*>(rgba) + dataSize);
+    napi_value promise;
+    if (napi_create_promise(env, &task->deferred, &promise) != napi_ok) {
+        delete task;
+        napi_throw_error(env, nullptr, "failed to create detector promise");
+        return nullptr;
+    }
+    napi_value resourceName;
+    napi_create_string_utf8(env, "FastestDet", NAPI_AUTO_LENGTH, &resourceName);
+    if (napi_create_async_work(env, nullptr, resourceName, ExecuteFastestDet,
+        CompleteFastestDet, task, &task->work) != napi_ok ||
+        napi_queue_async_work(env, task->work) != napi_ok) {
+        napi_value error;
+        napi_create_string_utf8(env, "failed to queue detector", NAPI_AUTO_LENGTH, &error);
+        napi_reject_deferred(env, task->deferred, error);
+        if (task->work != nullptr) napi_delete_async_work(env, task->work);
+        delete task;
+    }
+    return promise;
+}
+
 EXTERN_C_START
 extern "C" napi_value Init(napi_env env, napi_value exports) {
     OH_LOG_INFO(LOG_APP, "ohos_NAPI Init called.");
@@ -2735,6 +3429,16 @@ extern "C" napi_value Init(napi_env env, napi_value exports) {
         { "releaseLocalLlm", 0, ReleaseLocalLlm, 0, 0, 0, napi_default, 0 },
         { "getRuntimeMemorySnapshot", 0, GetRuntimeMemorySnapshot, 0, 0, 0, napi_default, 0 },
         { "runVoiceLogicRegression", 0, RunVoiceLogicRegression, 0, 0, 0, napi_default, 0 },
+        { "initMindSporeModel", 0, InitMindSporeModel, 0, 0, 0, napi_default, 0 },
+        { "getMindSporeNnrtDevices", 0, GetMindSporeNnrtDevices, 0, 0, 0, napi_default, 0 },
+        { "runVadParity", 0, RunVadParity, 0, 0, 0, napi_default, 0 },
+        { "runVadPcmParity", 0, RunVadPcmParity, 0, 0, 0, napi_default, 0 },
+        { "runVadStabilityAsync", 0, RunVadStabilityAsync, 0, 0, 0, napi_default, 0 },
+        { "runMindSporeInference", 0, RunMindSporeInference, 0, 0, 0, napi_default, 0 },
+        { "runMindSporeImageInference", 0, RunMindSporeImageInference, 0, 0, 0, napi_default, 0 },
+        { "runMindSporeImageInferenceAsync", 0, RunMindSporeImageInferenceAsync, 0, 0, 0, napi_default, 0 },
+        { "runFastestDetAsync", 0, RunFastestDetAsync, 0, 0, 0, napi_default, 0 },
+        { "releaseMindSporeModel", 0, ReleaseMindSporeModel, 0, 0, 0, napi_default, 0 },
         // 性能监控
         { "enableDevMetrics", 0, EnableDevMetrics, 0, 0, 0, napi_default, 0 },
         { "initMetricsStorage", 0, InitMetricsStorage, 0, 0, 0, napi_default, 0 },

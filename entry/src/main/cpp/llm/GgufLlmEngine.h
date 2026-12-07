@@ -22,6 +22,9 @@ public:
         const std::vector<std::pair<std::string, std::string>>& messages,
         LlmStreamCallback onToken,
         LlmCompleteCallback onComplete) override;
+    void CallStreamingBlocking(
+        const std::vector<std::pair<std::string, std::string>>& messages,
+        LlmStreamCallback onToken, LlmCompleteCallback onComplete);
     std::string Call(const std::vector<std::pair<std::string, std::string>>& messages) override;
     void Release() override;
     bool IsInitialized() const override { return m_initialized.load(); }
@@ -31,6 +34,8 @@ public:
     void SetDiagnosticDecodeTokens(int tokens) override;
 
 private:
+    void RunStreaming(const std::vector<std::pair<std::string, std::string>>& messages,
+                      LlmStreamCallback onToken, LlmCompleteCallback onComplete);
     std::string BuildPrompt(const std::vector<std::pair<std::string, std::string>>& messages);
     bool Tokenize(const std::string& text, std::vector<int>& tokens) const;
     std::string TokenToPiece(int token) const;

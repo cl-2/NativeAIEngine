@@ -26,6 +26,8 @@ add_library(native_lib SHARED
     llm/GgufLlmEngine.cpp
     llm/RemoteLlmEngine.cpp
     llm/BpeTokenizer.cpp
+    inference/MindSporeLiteRunner.cpp
+    inference/VadParityRunner.cpp
 )
 
 option(OHOS_GGML_CPU_VARIANTS
@@ -110,6 +112,11 @@ set_target_properties(sherpa-onnx-c-api PROPERTIES
     IMPORTED_NO_SONAME TRUE
 )
 
+add_library(onnxruntime SHARED IMPORTED)
+set_target_properties(onnxruntime PROPERTIES
+    IMPORTED_LOCATION ${NATIVERENDER_ROOT_PATH}/libs/${OHOS_ARCH}/libonnxruntime.so.1.18.0
+)
+
 target_link_libraries(native_lib PUBLIC
     ace_napi.z          # NAPI 库
     hilog_ndk.z         # OpenHarmony 日志库
@@ -122,3 +129,6 @@ target_link_libraries(native_lib PUBLIC
 )
 target_link_libraries(native_lib PRIVATE sherpa-onnx-c-api)
 target_link_libraries(native_lib PRIVATE llama)
+target_link_libraries(native_lib PRIVATE mindspore_lite_ndk)
+target_link_libraries(native_lib PRIVATE hitrace_ndk.z)
+target_link_libraries(native_lib PRIVATE onnxruntime)

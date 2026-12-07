@@ -15,6 +15,11 @@ entry/oh_modules/
 .vscode/
 .local/
 local.properties
+platforms/android/.gradle/
+platforms/android/.deps/
+platforms/android/local.properties
+platforms/android/**/.externalNativeBuild/
+platforms/android/captures/
 CMakeUserPresets.json
 *.suo
 *.ntvs*

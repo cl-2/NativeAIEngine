@@ -27,6 +27,14 @@ import {
   deterministicSkillRouteVectors,
   routeDeterministicSkill
 } from './DeterministicSkillRouter';
+import { MockVehicleService } from '../vehicle/MockVehicleService';
+import { VehicleToolController, VehicleToolResult } from '../vehicle/VehicleToolController';
+import {
+  parseVehicleToolCall,
+  VehicleToolCall,
+  VehicleToolRegressionVector,
+  vehicleToolRegressionVectors
+} from '../vehicle/VehicleToolParser';
 
 export interface VoiceRegressionCase {
   name: string;
@@ -86,12 +94,12 @@ export class VoiceRegressionRunner {
     return this.history.slice();
   }
 
-  static run(): VoiceRegressionReport {
+  static async run(): Promise<VoiceRegressionReport> {
     if (this.running) throw new Error('语音逻辑回归正在运行');
     if (!this.baseDir) throw new Error('语音逻辑回归尚未初始化');
     this.running = true;
     const report: VoiceRegressionReport = {
-      schemaVersion: 5,
+      schemaVersion: 6,
       startedAt: Date.now(),
       finishedAt: 0,
       success: false,
@@ -101,7 +109,7 @@ export class VoiceRegressionRunner {
       routeCases: [],
       skillCases: [],
       error: '',
-      scope: '确定性逻辑：ASR语气词过滤、对话状态机、打断握手、隐私路由、本地指令路由、中文提醒与备忘解析',
+      scope: '确定性逻辑：ASR中间/最终结果、对话状态机、打断握手、端云路由、本地指令及车控安全策略',
       persisted: false,
       persistError: ''
     };
@@ -111,6 +119,8 @@ export class VoiceRegressionRunner {
       report.nativeCases = nativeReport.cases;
       report.routeCases = this.runRouteVectors();
       report.skillCases = this.runSkillVectors();
+      const vehicleCases: VoiceRegressionCase[] = await this.runVehicleVectors();
+      report.skillCases = report.skillCases.concat(vehicleCases);
       const routePassed: number = this.countPassed(report.routeCases);
       const skillPassed: number = this.countPassed(report.skillCases);
       report.passed = nativeReport.passed + routePassed + skillPassed;
@@ -215,6 +225,76 @@ export class VoiceRegressionRunner {
       });
     }
     return cases;
+  }
+
+  private static async runVehicleVectors(): Promise<VoiceRegressionCase[]> {
+    const cases: VoiceRegressionCase[] = [];
+    const parserVectors: VehicleToolRegressionVector[] = vehicleToolRegressionVectors();
+    for (let i: number = 0; i < parserVectors.length; i++) {
+      const vector: VehicleToolRegressionVector = parserVectors[i];
+      const actual: VehicleToolCall = parseVehicleToolCall(vector.input);
+      cases.push({
+        name: 'vehicle_parser:' + i.toString() + ':' + vector.expectedTool,
+        passed: actual.tool === vector.expectedTool &&
+          (vector.expectedTool !== 'set_ac_temperature' && vector.expectedTool !== 'set_driver_window' ||
+            actual.numberValue === vector.expectedNumber),
+        detail: 'input=' + vector.input + ',expected=' + vector.expectedTool + ',actual=' + actual.tool
+      });
+    }
+
+    const service: MockVehicleService = new MockVehicleService();
+    const controller: VehicleToolController = new VehicleToolController();
+    let result: VehicleToolResult = await controller.execute(parseVehicleToolCall('把空调调到22度'), service, 1000);
+    cases.push(this.vehicleCase('safe_command_executes',
+      result.status === 'executed' && service.getState().targetTemperatureC === 22, result));
+
+    result = await controller.execute(parseVehicleToolCall('把空调调到22度'), service, 1100);
+    cases.push(this.vehicleCase('same_target_is_idempotent', result.status === 'noop', result));
+
+    await service.reset();
+    await service.setSpeed(40);
+    result = await controller.execute(parseVehicleToolCall('主驾车窗开一半'), service, 2000);
+    cases.push(this.vehicleCase('moving_window_requires_confirmation',
+      result.status === 'confirmation_required' && service.getState().driverWindowPercent === 0, result));
+    result = await controller.execute(parseVehicleToolCall('主驾车窗开一半'), service, 2100);
+    cases.push(this.vehicleCase('duplicate_pending_does_not_execute',
+      result.status === 'confirmation_required' && service.getState().driverWindowPercent === 0, result));
+    result = await controller.execute(parseVehicleToolCall('确认车控'), service, 2500);
+    cases.push(this.vehicleCase('voice_confirmation_executes',
+      result.status === 'executed' && service.getState().driverWindowPercent === 50, result));
+
+    await service.reset();
+    await service.setSpeed(40);
+    await controller.execute(parseVehicleToolCall('主驾车窗开一半'), service, 3000);
+    result = await controller.execute(parseVehicleToolCall('取消车控'), service, 3500);
+    cases.push(this.vehicleCase('voice_cancel_keeps_state',
+      result.status === 'cancelled' && service.getState().driverWindowPercent === 0, result));
+
+    await controller.execute(parseVehicleToolCall('主驾车窗开一半'), service, 4000);
+    result = await controller.execute(parseVehicleToolCall('确认车控'), service, 19001);
+    cases.push(this.vehicleCase('confirmation_expires',
+      result.status === 'expired' && service.getState().driverWindowPercent === 0, result));
+
+    await service.reset();
+    await service.setSpeed(100);
+    result = await controller.execute(parseVehicleToolCall('主驾车窗全开'), service, 20000);
+    cases.push(this.vehicleCase('high_speed_window_is_blocked',
+      result.status === 'blocked' && service.getState().driverWindowPercent === 0, result));
+
+    await service.reset();
+    await service.setGear('R');
+    result = await controller.execute(parseVehicleToolCall('主驾车窗全开'), service, 21000);
+    cases.push(this.vehicleCase('reverse_window_is_blocked',
+      result.status === 'blocked' && service.getState().driverWindowPercent === 0, result));
+    return cases;
+  }
+
+  private static vehicleCase(name: string, passed: boolean, result: VehicleToolResult): VoiceRegressionCase {
+    return {
+      name: 'vehicle:' + name,
+      passed,
+      detail: 'status=' + result.status + ',tool=' + result.tool + ',response=' + result.response
+    };
   }
 
   private static countPassed(cases: VoiceRegressionCase[]): number {

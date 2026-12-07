@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "NativeAIEngineAndroid"
+rootProject.name = "NativeAIEngine"
 include(":app")

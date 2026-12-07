@@ -1,4 +1,4 @@
-# OHOSNativeAIEngine
+# NativeAIEngine
 
 面向 HarmonyOS 和 Android 的端侧 AI 语音助手。项目复用 C++ 推理与会话核心，接入实时语音识别、语音打断、本地 GGUF 和语音合成。两端分别在 nova 14 和红米 K70 上验证了离线语音对话。
 

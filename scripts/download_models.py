@@ -1,5 +1,5 @@
 """
-download_models.py — 下载 OHOSNativeAIEngine 内置语音模型
+download_models.py — 下载 NativeAIEngine 内置语音模型
 
 用法:
   python scripts/download_models.py               # 下载 ASR + TTS + VAD 模型
@@ -31,7 +31,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 # GitHub 仓库信息（改成你自己的）
 REPO_OWNER = "cl-2"
-REPO_NAME = "OHOSNativeAIEngine"
+REPO_NAME = "NativeAIEngine"
 RELEASE_TAG = "v1.0"
 
 # 模型包下载地址（GitHub Releases）
@@ -255,7 +255,7 @@ def download_core_fallback() -> bool:
 
 def main():
     print("=" * 60)
-    print("  OHOSNativeAIEngine — 模型下载工具")
+    print("  NativeAIEngine — 模型下载工具")
     print("=" * 60)
 
     # 解析参数

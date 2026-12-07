@@ -79,7 +79,7 @@ def package_core():
 
 def main():
     print("=" * 60)
-    print("  OHOSNativeAIEngine — 模型打包工具")
+    print("  NativeAIEngine — 模型打包工具")
     print("=" * 60)
     print()
 

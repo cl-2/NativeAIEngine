@@ -85,7 +85,8 @@ public:
     /// 切换声音风格
     bool SetVoiceStyle(const std::string& voiceName);
 
-    /// 获取当前声音风格
+    /// 返回当前声音风格的快照，供调用方在锁释放后使用
+    // cppcheck-suppress returnByReference
     std::string GetCurrentVoiceStyle() const;
 
     // ========== 语音合成 ==========

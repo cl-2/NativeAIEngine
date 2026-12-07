@@ -246,6 +246,7 @@ bool SupertonicTtsEngine::SetVoiceStyle(const std::string& voiceName) {
 }
 
 std::string SupertonicTtsEngine::GetCurrentVoiceStyle() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
     return m_currentVoice.name;
 }
 

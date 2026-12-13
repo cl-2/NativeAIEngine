@@ -95,6 +95,8 @@ flowchart TD
 
 ## 真机性能基线
 
+最新的测试口径、优化对照与复测方法见 [性能优化记录](performance-records/README.md)。
+
 2026-08-03 在 nova 14（12 GB RAM、arm64-v8a、HarmonyOS `TLR-AL00 6.1.0.117(SP8C00E115R10P4)`）上测得。构建为 Debug HAP，本地模型为 Qwen2.5-0.5B-Instruct Q4_K_M。
 
 | 指标 | 实测结果 | 说明 |

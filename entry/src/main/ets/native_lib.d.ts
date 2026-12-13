@@ -108,7 +108,8 @@ interface NativeLibModule {
   ackTtsChunk(sampleCount: number, generation: number): void;
   // startAssistant - 启动ASR引擎
   // 参数: (asrModelDir, vadModelPath, kwsModelPath, asrCallback)
-  startAssistant(asrModelDir: string, vadModelPath: string, kwsModelPath: string, asrCallback: AsrCallback): void;
+  startAssistant(asrModelDir: string, vadModelPath: string, kwsModelPath: string, asrCallback: AsrCallback,
+    useSmallCtc?: boolean): void;
   // setPerfCallback - 单独注册性能监控回调
   setPerfCallback(perfCallback: PerfCallback): void;
   feedAudio(buffer: ArrayBuffer): void;

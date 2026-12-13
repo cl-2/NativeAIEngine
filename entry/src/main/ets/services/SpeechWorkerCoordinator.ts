@@ -12,25 +12,16 @@ export interface AsrWorkerEvent {
   error: string;
 }
 
-export interface AsrPrewarmEvent {
-  success: boolean;
-  durationMs: number;
-  error: string;
-}
-
 /** Keeps Worker creation/reuse and message protocol out of the ArkUI page. */
 export class SpeechWorkerCoordinator {
   private ttsWorker?: worker.ThreadWorker;
   private asrWorker?: worker.ThreadWorker;
-  private prewarmedAsrWorker?: worker.ThreadWorker;
   private ttsEventCallback?: (event: TtsWorkerEvent) => void;
 
-  get hasAsrWorker(): boolean { return this.asrWorker !== undefined; }
   get hasTtsWorker(): boolean { return this.ttsWorker !== undefined; }
 
   initializeTts(onEvent: (event: TtsWorkerEvent) => void): void {
     this.ttsEventCallback = onEvent;
-    this.ensureTtsWorker();
   }
 
   private ensureTtsWorker(): boolean {
@@ -68,38 +59,28 @@ export class SpeechWorkerCoordinator {
     this.ttsWorker?.postMessage({ msgType: command });
   }
 
-  prewarmAsr(modelDir: string, vadModelPath: string,
-    onComplete: (event: AsrPrewarmEvent) => void): void {
-    const instance: worker.ThreadWorker = new worker.ThreadWorker(
-      'entry/ets/workers/AsrWorker.ets', { name: 'ASR Prewarm' });
+  startAsr(modelDir: string, vadModelPath: string, useSmallCtc: boolean,
+    onEvent: (event: AsrWorkerEvent) => void): void {
+    if (!this.asrWorker) {
+      this.asrWorker = new worker.ThreadWorker(
+        'entry/ets/workers/AsrWorker.ets', { name: 'ASR Worker' });
+    }
+    const instance: worker.ThreadWorker = this.asrWorker;
     instance.onmessage = (message: MessageEvents): void => {
-      if ((message.data['msgType'] as string) !== 'asr-prewarm-done') return;
-      onComplete({
-        success: message.data['success'] as boolean,
-        durationMs: message.data['durationMs'] as number,
+      if (this.asrWorker !== instance) return;
+      onEvent({
+        type: message.data['msgType'] as string,
+        text: (message.data['text'] as string) || '',
+        isFinal: message.data['isFinal'] as boolean,
         error: (message.data['error'] as string) || ''
       });
     };
-    instance.postMessage({ msgType: 'prewarmAsr', asrModelDir: modelDir, vadModelPath });
-    this.prewarmedAsrWorker = instance;
-  }
-
-  startAsr(modelDir: string, vadModelPath: string,
-    onEvent: (event: AsrWorkerEvent) => void): void {
-    if (!this.asrWorker) {
-      this.asrWorker = this.prewarmedAsrWorker || new worker.ThreadWorker(
-        'entry/ets/workers/AsrWorker.ets', { name: 'ASR Worker' });
-      this.prewarmedAsrWorker = undefined;
-      this.asrWorker.onmessage = (message: MessageEvents): void => {
-        onEvent({
-          type: message.data['msgType'] as string,
-          text: (message.data['text'] as string) || '',
-          isFinal: message.data['isFinal'] as boolean,
-          error: (message.data['error'] as string) || ''
-        });
-      };
-    }
-    this.asrWorker.postMessage({ msgType: 'startAsr', asrModelDir: modelDir, vadModelPath });
+    instance.onerror = (error): void => {
+      if (this.asrWorker !== instance) return;
+      this.asrWorker = undefined;
+      onEvent({ type: 'asr-worker-error', text: '', isFinal: false, error: error.message });
+    };
+    instance.postMessage({ msgType: 'startAsr', asrModelDir: modelDir, vadModelPath, useSmallCtc });
   }
 
   stopAsr(): void {

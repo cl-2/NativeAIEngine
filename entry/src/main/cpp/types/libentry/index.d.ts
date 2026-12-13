@@ -16,9 +16,11 @@ interface NativeLibModule {
   beginTtsLifecycleLease(): void;
   endTtsLifecycleLease(): void;
   ackTtsChunk(sampleCount: number, generation: number): void;
-  startAssistant(asrModelDir: string, vadModelPath: string, kwsModelPath: string, callback: AsrCallback): void;
+  startAssistant(asrModelDir: string, vadModelPath: string, kwsModelPath: string, callback: AsrCallback,
+    useSmallCtc?: boolean): void;
   setPerfCallback(callback: PerfCallback): void;
   feedAudio(pcmData: ArrayBuffer): void;
+  finishAsrUtterance(): boolean;
   stopAssistant(): void;
   // RawFile API
   initRawfileMgmt(abilityContext: Object): boolean;

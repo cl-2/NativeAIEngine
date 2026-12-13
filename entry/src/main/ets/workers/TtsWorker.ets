@@ -261,7 +261,9 @@ workerPort.onmessage = async (e: MessageEvents) => {
   const msgType: string = e.data['msgType'] as string;
 
   if (msgType === 'startTts') {
+    const generation: number = ttsGenerationId;
     if (cleanupPromise) await cleanupPromise;
+    if (generation !== ttsGenerationId) return;
     const text: string = e.data['text'] as string;
     const modelDir: string = e.data['modelDir'] as string;
     const speed: number = e.data['speed'] as number;

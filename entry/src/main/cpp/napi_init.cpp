@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <algorithm>
 #include <cstdio>
+#include <exception>
 #include <unistd.h>
 #include <sys/stat.h>
 #include "third_party/llama.cpp/vendor/nlohmann/json.hpp"
@@ -165,6 +166,7 @@ static std::atomic<bool> g_isAsrRunning(false);
 // Online stream 只能由解码线程操作。其他线程只投递 reset 请求，避免
 // DecodeOnlineStream 与 OnlineStreamReset 并发进入 sherpa-onnx。
 static std::atomic<bool> g_asrResetRequested(false);
+static std::atomic<bool> g_asrFinishRequested(false);
 // 全双工 Action 回调 TSFN（状态机 → ArkTS）
 static napi_threadsafe_function g_duplexActionTsFunction = nullptr;
 
@@ -175,6 +177,7 @@ struct DuplexActionData {
 };
 
 static const SherpaOnnxOnlineRecognizer* g_asrRecognizer = nullptr;
+static bool g_asrUsesSmallCtc = false;
 static const SherpaOnnxOnlineStream* g_asrStream = nullptr;
 static const SherpaOnnxVoiceActivityDetector* g_vad = nullptr;
 static const SherpaOnnxVoiceActivityDetector* g_bargeInVad = nullptr;
@@ -245,14 +248,53 @@ static void DuplexActionCallJsCallback(napi_env env, napi_value jsCallback, void
     delete cbData;
 }
 
+static bool CanFinalizeAsr() {
+    const auto state = g_audioStateMachine.GetCurrentState();
+    return g_isAsrRunning.load() && g_audioStateMachine.IsRunning() &&
+        !g_bargeInHandoffPending.load() &&
+        (state == AudioState::LISTENING || state == AudioState::ASR_PROCESSING);
+}
+
+// Executed only by the ASR decoder thread, after accepting the current PCM batch.
+static void FinalizeAsrStream(std::string& lastText, const char* reason) {
+    if (!g_asrRecognizer || !g_asrStream) return;
+    SherpaOnnxOnlineStreamInputFinished(g_asrStream);
+    while (SherpaOnnxIsOnlineStreamReady(g_asrRecognizer, g_asrStream)) {
+        SherpaOnnxDecodeOnlineStream(g_asrRecognizer, g_asrStream);
+    }
+    const auto* result = SherpaOnnxGetOnlineStreamResult(g_asrRecognizer, g_asrStream);
+    const std::string text = result && result->text && result->text[0] ? result->text : lastText;
+    if (result) SherpaOnnxDestroyOnlineRecognizerResult(result);
+    SherpaOnnxOnlineStreamReset(g_asrRecognizer, g_asrStream);
+    lastText.clear();
+
+    if (!ShouldDiscardAsrFinal(text) && CanFinalizeAsr()) {
+        OH_LOG_INFO(LOG_APP, "ohos_ASR final reason=%{public}s bytes=%{public}zu", reason, text.size());
+        g_audioStateMachine.OnAsrFinal(text);
+    } else {
+        if (!text.empty() && ShouldDiscardAsrFinal(text)) {
+            MetricsCollector::Record(MetricType::AsrFillerDiscard, 1.0);
+        }
+        g_audioStateMachine.OnAsrInterim("");
+    }
+}
+
+static void ResetAsrVad() {
+    if (g_vad) SherpaOnnxVoiceActivityDetectorReset(g_vad);
+    std::lock_guard<std::mutex> stateLock(g_bargeInMutex);
+    g_feedAudioState.vadAccumulator.clear();
+}
+
 // --- ASR 后台解码线程 ---
 static void BackgroundAsrThread() {
     OH_LOG_INFO(LOG_APP, "ohos_ASR BackgroundAsrThread started");
     std::string lastText = "";
     auto lastPartialAt = std::chrono::steady_clock::now();
+    size_t vadQuietSamples = 0;
 
     while (g_isAsrRunning.load()) {
         if (g_asrResetRequested.exchange(false)) {
+            g_asrFinishRequested.store(false);
             if (g_asrRecognizer && g_asrStream) {
                 SherpaOnnxOnlineStreamReset(g_asrRecognizer, g_asrStream);
             }
@@ -264,6 +306,7 @@ static void BackgroundAsrThread() {
                 g_feedAudioState.vadAccumulator.clear();
             }
             lastText.clear();
+            vadQuietSamples = 0;
             g_audioStateMachine.OnAsrInterim("");
             MetricsCollector::Record(MetricType::AsrDecoderReset, 1.0);
             OH_LOG_INFO(LOG_APP, "ohos_ASR decoder-owned stream reset completed");
@@ -276,6 +319,11 @@ static void BackgroundAsrThread() {
         size_t samplesRead = g_audioRingBuffer.ReadToVector(localBuf, kStreamingBatchSamples);
 
         if (samplesRead == 0) {
+            if (g_asrFinishRequested.exchange(false) && CanFinalizeAsr()) {
+                FinalizeAsrStream(lastText, "manual");
+                ResetAsrVad();
+                vadQuietSamples = 0;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             continue;
         }
@@ -353,75 +401,51 @@ static void BackgroundAsrThread() {
                 auto vadEnd = std::chrono::high_resolution_clock::now();
                 auto vadNs = std::chrono::duration_cast<std::chrono::nanoseconds>(vadEnd - vadStart).count();
                 MetricsCollector::RecordVadLatency(static_cast<double>(vadNs) / 1000000.0);
+                if (SherpaOnnxVoiceActivityDetectorDetected(g_vad)) {
+                    vadQuietSamples = 0;
+                } else {
+                    vadQuietSamples += vadBatch.size();
+                }
             }
 
             // VAD 检测到句尾后，只定稿当前在线 stream；语音段本身不能重复喂给 ASR。
             while (!SherpaOnnxVoiceActivityDetectorEmpty(g_vad) && g_isAsrRunning.load()) {
                 const SherpaOnnxSpeechSegment* seg = SherpaOnnxVoiceActivityDetectorFront(g_vad);
                 if (seg && seg->samples && seg->n > 0) {
-                    // VAD 已经观察到配置的尾部静音，通知在线识别器排空右上下文。
-                    SherpaOnnxOnlineStreamInputFinished(g_asrStream);
-                    while (SherpaOnnxIsOnlineStreamReady(g_asrRecognizer, g_asrStream)) {
-                        SherpaOnnxDecodeOnlineStream(g_asrRecognizer, g_asrStream);
-                    }
                     double segAudioDurationMs = (double)seg->n / 16000.0 * 1000.0;
                     MetricsCollector::Record(MetricType::VadSpeechDurationMs, segAudioDurationMs);
                     MetricsCollector::RecordRingBufferFillRate(
                         (double)g_audioRingBuffer.Size() / (double)g_audioRingBuffer.Capacity());
 
-                    // flush 后正常应有完整结果；若底层返回空对象，回退到最近一次实时结果。
-                    const SherpaOnnxOnlineRecognizerResult* r =
-                        SherpaOnnxGetOnlineStreamResult(g_asrRecognizer, g_asrStream);
-                    std::string currentText =
-                        (r && r->text && strlen(r->text) > 0) ? std::string(r->text) : lastText;
-                    if (!currentText.empty() && !ShouldDiscardAsrFinal(currentText)) {
-                        OH_LOG_INFO(LOG_APP, "ohos_ASR VAD result: seg=%{public}d samples(%.0fms) → \"%{public}s\"",
-                            seg->n, segAudioDurationMs, currentText.c_str());
-                OH_LOG_INFO(LOG_APP, "OHOS_load: VAD seg=%.0fms text=\"%{public}s\"",
-                    segAudioDurationMs, currentText.c_str());
-                        // 通过状态机处理 ASR 最终结果
-                        g_audioStateMachine.OnAsrFinal(currentText);
-                    } else if (!currentText.empty()) {
-                        MetricsCollector::Record(MetricType::AsrFillerDiscard, 1.0);
-                        OH_LOG_INFO(LOG_APP,
-                            "ohos_ASR discarded filler/noise final: \"%{public}s\" duration=%.0fms",
-                            currentText.c_str(), segAudioDurationMs);
-                        g_audioStateMachine.OnAsrInterim("");
-                    } else {
-                        OH_LOG_INFO(LOG_APP, "ohos_ASR segment result: EMPTY (r=%p, text=%p)", r, r ? r->text : nullptr);
-                        g_audioStateMachine.OnAsrInterim("");
-                    }
-                    if (r) SherpaOnnxDestroyOnlineRecognizerResult(r);
-
-                    // 重置 stream，为下一个语音段做准备
-                    SherpaOnnxOnlineStreamReset(g_asrRecognizer, g_asrStream);
-                    lastText.clear();
-                    // 不清理 RingBuffer — VAD 已经消费了音频，剩余音频属于下一句
-                    OH_LOG_INFO(LOG_APP, "ohos_ASR VAD segment done (ring not cleared)");
+                    g_asrFinishRequested.store(false);
+                    FinalizeAsrStream(lastText, "vad");
+                    vadQuietSamples = 0;
                 }
                 SherpaOnnxDestroySpeechSegment(seg);
                 SherpaOnnxVoiceActivityDetectorPop(g_vad);
             }
 
-            // ASR 可能从一次轻微碰撞/气流中产生 partial，但该声音没有达到
-            // VAD 的有效语音段条件，因此永远不会形成 final。若 VAD 已连续
-            // 900 ms 判定无人声，丢弃这个孤儿 partial，避免污染下一句话。
-            const bool vadSpeechDetected =
-                SherpaOnnxVoiceActivityDetectorDetected(g_vad) != 0;
+            // Quiet speech can yield text without completing a Silero segment.
+            // Allow the online endpoint to finish it after both text and VAD settle.
+            constexpr size_t kFallbackVadQuietSamples = 16000 * 12 / 10;
             const auto partialIdleMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - lastPartialAt).count();
-            if (!lastText.empty() && !vadSpeechDetected && partialIdleMs >= 900) {
+            if (!lastText.empty() && vadQuietSamples >= kFallbackVadQuietSamples && partialIdleMs >= 1200 &&
+                !ShouldDiscardAsrFinal(lastText) && CanFinalizeAsr() &&
+                SherpaOnnxOnlineStreamIsEndpoint(g_asrRecognizer, g_asrStream)) {
+                g_asrFinishRequested.store(false);
+                FinalizeAsrStream(lastText, "online-endpoint");
+                ResetAsrVad();
+                vadQuietSamples = 0;
+            } else if (!lastText.empty() && vadQuietSamples >= 16000 * 4 && partialIdleMs >= 4000) {
                 OH_LOG_INFO(LOG_APP,
                     "ohos_ASR orphan partial reset after %{public}lldms: \"%{public}s\"",
                     static_cast<long long>(partialIdleMs), lastText.c_str());
                 MetricsCollector::Record(MetricType::AsrOrphanPartialReset, 1.0);
                 SherpaOnnxOnlineStreamReset(g_asrRecognizer, g_asrStream);
-                SherpaOnnxVoiceActivityDetectorReset(g_vad);
-                {
-                    std::lock_guard<std::mutex> stateLock(g_bargeInMutex);
-                    g_feedAudioState.vadAccumulator.clear();
-                }
+                ResetAsrVad();
                 lastText.clear();
+                vadQuietSamples = 0;
                 g_audioStateMachine.OnAsrInterim("");
             }
         } else {
@@ -485,8 +509,21 @@ static void BackgroundAsrThread() {
                 SherpaOnnxOnlineStreamReset(g_asrRecognizer, g_asrStream);
             }
         }
+        if (g_asrFinishRequested.exchange(false) && CanFinalizeAsr()) {
+            FinalizeAsrStream(lastText, "manual");
+            ResetAsrVad();
+            vadQuietSamples = 0;
+        }
     }
     OH_LOG_INFO(LOG_APP, "ohos_ASR BackgroundAsrThread finished (isRunning=%{public}d)", g_isAsrRunning.load());
+}
+
+static napi_value FinishAsrUtterance(napi_env env, napi_callback_info) {
+    const bool accepted = CanFinalizeAsr();
+    if (accepted) g_asrFinishRequested.store(true);
+    napi_value result;
+    napi_get_boolean(env, accepted, &result);
+    return result;
 }
 
 // --- NAPI: setDuplexCallbacks(callback) ---
@@ -517,15 +554,63 @@ static napi_value SetDuplexCallbacks(napi_env env, napi_callback_info info) {
     return result;
 }
 
-// --- NAPI: startAssistant(asrModelDir, vadModelPath, kwsModelPath, callback) ---
+// Called after capture stops or before a different recognizer is initialized.
+static void ReleaseAsrStreamAndVad() {
+    std::lock_guard<std::mutex> stateLock(g_bargeInMutex);
+    if (g_asrStream) {
+        SherpaOnnxDestroyOnlineStream(g_asrStream);
+        g_asrStream = nullptr;
+    }
+    if (g_vad) {
+        SherpaOnnxDestroyVoiceActivityDetector(g_vad);
+        g_vad = nullptr;
+    }
+    if (g_bargeInVad) {
+        SherpaOnnxDestroyVoiceActivityDetector(g_bargeInVad);
+        g_bargeInVad = nullptr;
+    }
+    g_vadLoaded.store(false);
+}
+
+static bool HasPreparedCtcOrtModel(const std::string& path) {
+    // This optional artifact was generated with the target CPU and ORT 1.18.
+    constexpr off_t kPreparedModelBytes = 26964992;
+    struct stat metadata{};
+    if (stat(path.c_str(), &metadata) != 0 || metadata.st_size != kPreparedModelBytes) return false;
+    FILE* file = fopen(path.c_str(), "rb");
+    if (!file) return false;
+    char header[8]{};
+    const bool valid = fread(header, 1, sizeof(header), file) == sizeof(header) &&
+        memcmp(header + 4, "ORTM", 4) == 0;
+    fclose(file);
+    return valid;
+}
+
+// --- NAPI: startAssistant(asrModelDir, vadModelPath, kwsModelPath, callback, useSmallCtc?) ---
 static napi_value StartAssistant(napi_env env, napi_callback_info info) {
     auto saStart = std::chrono::steady_clock::now();
-    size_t argc = 4;
-    napi_value argv[4];
+    size_t argc = 5;
+    napi_value argv[5];
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     if (argc < 4) {
         OH_LOG_ERROR(LOG_APP, "ohos_ASR need 4 args (asrModelDir, vadModelPath, kwsModelPath, callback)");
         return nullptr;
+    }
+
+    bool useSmallCtc = false;
+    if (argc >= 5 && napi_get_value_bool(env, argv[4], &useSmallCtc) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "useSmallCtc must be boolean");
+        return nullptr;
+    }
+    if (g_asrRecognizer && g_asrUsesSmallCtc != useSmallCtc) {
+        if (g_isAsrRunning.load() || g_asrThread.joinable()) {
+            napi_throw_error(env, nullptr, "Stop recording before switching ASR models");
+            return nullptr;
+        }
+        ReleaseAsrStreamAndVad();
+        SherpaOnnxDestroyOnlineRecognizer(g_asrRecognizer);
+        g_asrRecognizer = nullptr;
+        g_asrPrewarmed.store(false);
     }
 
     // 解析参数
@@ -564,7 +649,10 @@ static napi_value StartAssistant(napi_env env, napi_callback_info info) {
     std::string encoderPath = asrModelDir + "/encoder-epoch-99-avg-1.int8.onnx";
     std::string decoderPath = asrModelDir + "/decoder-epoch-99-avg-1.int8.onnx";
     std::string joinerPath = asrModelDir + "/joiner-epoch-99-avg-1.onnx";
-    std::string tokensPath = asrModelDir + "/tokens.txt";
+    const std::string ctcModelPath = asrModelDir + "/small-ctc/model.int8.onnx";
+    const std::string ctcOrtPath = asrModelDir + "/small-ctc/model.optimized.ort";
+    const std::string ctcForceOnnxPath = asrModelDir + "/small-ctc/force-onnx";
+    const std::string tokensPath = asrModelDir + (useSmallCtc ? "/small-ctc/tokens.txt" : "/tokens.txt");
 
     SherpaOnnxOnlineTransducerModelConfig transducer;
     memset(&transducer, 0, sizeof(transducer));
@@ -574,7 +662,11 @@ static napi_value StartAssistant(napi_env env, napi_callback_info info) {
 
     SherpaOnnxOnlineModelConfig modelConfig;
     memset(&modelConfig, 0, sizeof(modelConfig));
-    modelConfig.transducer = transducer;
+    if (useSmallCtc) {
+        modelConfig.zipformer2_ctc.model = ctcModelPath.c_str();
+    } else {
+        modelConfig.transducer = transducer;
+    }
     modelConfig.tokens = tokensPath.c_str();
     modelConfig.num_threads = 2;
     modelConfig.debug = 1;
@@ -590,7 +682,7 @@ static napi_value StartAssistant(napi_env env, napi_callback_info info) {
     memset(&recognizerConfig, 0, sizeof(recognizerConfig));
     recognizerConfig.feat_config = featConfig;
     recognizerConfig.model_config = modelConfig;
-    recognizerConfig.decoding_method = "modified_beam_search";
+    recognizerConfig.decoding_method = useSmallCtc ? "greedy_search" : "modified_beam_search";
     // 4 路 beam 在移动端显著降低在线解码负担；保留 modified beam search 的稳定性。
     recognizerConfig.max_active_paths = 4;
     recognizerConfig.enable_endpoint = 1;
@@ -598,12 +690,12 @@ static napi_value StartAssistant(napi_env env, napi_callback_info info) {
     recognizerConfig.rule2_min_trailing_silence = 2.5f;
     recognizerConfig.rule3_min_utterance_length = 20.0f;
 
-    OH_LOG_INFO(LOG_APP, "ohos_ASR creating recognizer: method=%{public}s, max_paths=%{public}d, threads=%{public}d",
-        recognizerConfig.decoding_method, recognizerConfig.max_active_paths,
+    OH_LOG_INFO(LOG_APP, "ohos_ASR creating recognizer: model=%{public}s method=%{public}s, max_paths=%{public}d, threads=%{public}d",
+        useSmallCtc ? "small-ctc" : "transducer", recognizerConfig.decoding_method, recognizerConfig.max_active_paths,
         recognizerConfig.model_config.num_threads);
 
     // 如果已预热，跳过模型引擎创建
-    if (!g_asrPrewarmed.load() || prewarmMode) {
+    if (!g_asrRecognizer) {
 
     // 检查所有模型文件是否存在
     auto checkFile = [](const std::string& path, const char* name) -> bool {
@@ -616,15 +708,19 @@ static napi_value StartAssistant(napi_env env, napi_callback_info info) {
         OH_LOG_INFO(LOG_APP, "ohos_ASR model file found: %{public}s -> %{public}s", name, path.c_str());
         return true;
     };
-    if (!checkFile(encoderPath, "encoder")) {
+    if (useSmallCtc && !checkFile(ctcModelPath, "small-ctc")) {
+        napi_throw_error(env, nullptr, ("Missing CTC model: " + ctcModelPath).c_str());
+        return nullptr;
+    }
+    if (!useSmallCtc && !checkFile(encoderPath, "encoder")) {
         napi_throw_error(env, nullptr, ("Missing encoder model: " + encoderPath).c_str());
         return nullptr;
     }
-    if (!checkFile(decoderPath, "decoder")) {
+    if (!useSmallCtc && !checkFile(decoderPath, "decoder")) {
         napi_throw_error(env, nullptr, ("Missing decoder model: " + decoderPath).c_str());
         return nullptr;
     }
-    if (!checkFile(joinerPath, "joiner")) {
+    if (!useSmallCtc && !checkFile(joinerPath, "joiner")) {
         napi_throw_error(env, nullptr, ("Missing joiner model: " + joinerPath).c_str());
         return nullptr;
     }
@@ -633,12 +729,25 @@ static napi_value StartAssistant(napi_env env, napi_callback_info info) {
         return nullptr;
     }
 
-    g_asrRecognizer = SherpaOnnxCreateOnlineRecognizer(&recognizerConfig);
+    if (useSmallCtc && access(ctcForceOnnxPath.c_str(), F_OK) != 0 && HasPreparedCtcOrtModel(ctcOrtPath)) {
+        recognizerConfig.model_config.zipformer2_ctc.model = ctcOrtPath.c_str();
+        OH_LOG_INFO(LOG_APP, "ohos_ASR loading prepared CTC ORT model");
+        try {
+            g_asrRecognizer = SherpaOnnxCreateOnlineRecognizer(&recognizerConfig);
+        } catch (const std::exception& error) {
+            OH_LOG_WARN(LOG_APP, "ohos_ASR prepared CTC model rejected: %{public}s", error.what());
+        }
+        recognizerConfig.model_config.zipformer2_ctc.model = ctcModelPath.c_str();
+    }
+    if (!g_asrRecognizer) {
+        g_asrRecognizer = SherpaOnnxCreateOnlineRecognizer(&recognizerConfig);
+    }
     if (!g_asrRecognizer) {
         OH_LOG_ERROR(LOG_APP, "ohos_ASR SherpaOnnxCreateOnlineRecognizer FAILED");
         napi_throw_error(env, nullptr, "SherpaOnnxCreateOnlineRecognizer FAILED - model files may be invalid");
         return nullptr;
     }
+    g_asrUsesSmallCtc = useSmallCtc;
     OH_LOG_INFO(LOG_APP, "ohos_ASR recognizer created OK");
 
     // --- KWS 创建移到外部（每次真实启动时创建，不在预热时运行）---
@@ -731,6 +840,11 @@ static napi_value StartAssistant(napi_env env, napi_callback_info info) {
         }
     }
 
+    if (!g_asrStream) {
+        napi_throw_error(env, nullptr, "Failed to create ASR input stream");
+        return nullptr;
+    }
+
     // --- 创建 TSFN 回调（预热模式不创建 TSFN 和线程）---
     if (prewarmMode) {
         // 算子预热：喂一段静音让 CPU/NPU 缓存加载模型权重
@@ -771,6 +885,7 @@ static napi_value StartAssistant(napi_env env, napi_callback_info info) {
     g_asrResetRequested.store(true);
     g_isAsrRunning.store(true);
     g_asrThread = std::thread(BackgroundAsrThread);
+    g_asrPrewarmed.store(true);
     OH_LOG_INFO(LOG_APP, "ohos_ASR Assistant started, background thread launched");
     MetricsCollector::RecordProcessMemorySnapshot();
     auto saEnd = std::chrono::steady_clock::now();
@@ -1032,24 +1147,8 @@ static napi_value StopAssistant(napi_env env, napi_callback_info info) {
 
     // ASR 结果通过状态机 Action 回调传递，无需独立 TSFN
 
-    {
-        // Wait for an already-entered FeedAudio call before releasing VADs.
-        // The recognizer stays resident; the next duplex turn only rebuilds a stream.
-        std::lock_guard<std::mutex> stateLock(g_bargeInMutex);
-        if (g_asrStream) {
-            SherpaOnnxDestroyOnlineStream(g_asrStream);
-            g_asrStream = nullptr;
-        }
-        if (g_vad) {
-            SherpaOnnxDestroyVoiceActivityDetector(g_vad);
-            g_vad = nullptr;
-        }
-        if (g_bargeInVad) {
-            SherpaOnnxDestroyVoiceActivityDetector(g_bargeInVad);
-            g_bargeInVad = nullptr;
-        }
-        g_vadLoaded.store(false);
-    }
+    // The recognizer stays resident for the next recording with the same model.
+    ReleaseAsrStreamAndVad();
     {
         std::lock_guard<std::mutex> lock(g_audioBufMutex);
         g_audioBuffer.clear();
@@ -3408,6 +3507,7 @@ extern "C" napi_value Init(napi_env env, napi_value exports) {
         { "ackTtsChunk", 0, AckTtsChunk, 0, 0, 0, napi_default, 0 },
         { "startAssistant", 0, StartAssistant, 0, 0, 0, napi_default, 0 },
         { "feedAudio", 0, FeedAudio, 0, 0, 0, napi_default, 0 },
+        { "finishAsrUtterance", 0, FinishAsrUtterance, 0, 0, 0, napi_default, 0 },
         { "stopAssistant", 0, StopAssistant, 0, 0, 0, napi_default, 0 },
         { "setPerfCallback", 0, SetPerfCallback, 0, 0, 0, napi_default, 0 },
         { "initRawfileMgmt", 0, InitRawfileMgmt, 0, 0, 0, napi_default, 0 },

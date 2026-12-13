@@ -3,6 +3,7 @@
  * 自然呼吸主题：对话卡片 + 自适应语音交互坞
  */
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
+import { fileIo } from '@kit.CoreFileKit';
 import { connection } from '@kit.NetworkKit';
 import nativeLib from 'libnative_lib.so';
 import { getAbilityContext as getAbCtx } from '../utils/ContextHolder';
@@ -63,7 +64,6 @@ import {
 } from '../controllers/ConversationSessionController';
 import { SpeechModelInstaller } from '../services/SpeechModelInstaller';
 import {
-  AsrPrewarmEvent,
   AsrWorkerEvent,
   SpeechWorkerCoordinator,
   TtsWorkerEvent
@@ -150,6 +150,16 @@ struct Index {
   @State activeHistoryId: string = '';
   @State modelStatus: string = '';
   @State modelsReady: boolean = false;
+  @State private asrStarting: boolean = false;
+  @State private asrStopping: boolean = false;
+  @State private asrCtcAvailable: boolean = false;
+  @State private asrUseSmallCtc: boolean = false;
+  @State private asrReadyMs: number = 0;
+  private asrRequestId: number = 0;
+  private asrWorkerRequested: boolean = false;
+  private asrNativeSession: boolean = false;
+  private speechAssetsTask?: Promise<void>;
+  private speechPlaybackEpoch: number = 0;
 
   // 全双工模式状态
   @State fullDuplexActive: boolean = false;
@@ -211,35 +221,9 @@ struct Index {
   // 全双工模式切换（按钮触发，不依赖唤醒词）
   private toggleFullDuplex(): void {
     if (this.fullDuplexActive) {
-      console.info('OHOS_FLOW: toggleFullDuplex OFF');
-      nativeLib.stopFullDuplex();
-      this.fullDuplexActive = false;
-      this.fullDuplexState = 'IDLE';
-      this.logInfo = '全双工已关闭';
-      clearInterval(this.duplexTimer);
-      // 停止持续录音
-      if (this.isRecording || this.speechWorkers.hasAsrWorker) {
-        this.stopAsrInternal();
-        this.isRecording = false;
-      }
-      // 重新启用后台唤醒词监听
-
-    } else {
-      console.info('OHOS_FLOW: toggleFullDuplex ON');
-      this.lastFinalText = '';
-      try {
-        // 按钮模式 → 不依赖唤醒词，直接进入对话循环
-        nativeLib.startFullDuplex();
-        this.fullDuplexActive = true;
-        this.logInfo = '🎤 全双工模式';
-        this.duplexTimer = setInterval((): void => {
-          this.fullDuplexState = nativeLib.getFullDuplexState() as string;
-
-        }, 500);
-        setTimeout((): void => this.toggleRecord(), 200);
-      } catch (e) {
-        this.logInfo = '全双工启动失败: ' + String(e);
-      }
+      this.stopAsrInternal();
+    } else if (!this.asrStarting && !this.asrStopping && !this.isRecording) {
+      void this.startAsr(true);
     }
   }
 
@@ -462,7 +446,19 @@ struct Index {
 
   // ---------- 生命周期 ----------
   aboutToAppear(): void {
-    // 初始化 TTS worker
+    const ctcDir: string = this.prepareAsrModelDir() + '/small-ctc';
+    try {
+      this.asrCtcAvailable = fileIo.statSync(ctcDir + '/model.int8.onnx').size === 26342340 &&
+        fileIo.statSync(ctcDir + '/tokens.txt').size === 13366;
+    } catch (_) {
+      this.asrCtcAvailable = false;
+    }
+    if (this.asrCtcAvailable) {
+      try {
+        this.asrUseSmallCtc = fileIo.statSync(ctcDir + '/model.optimized.ort').size > 0;
+      } catch (_) {}
+    }
+    // Register playback events. The Worker and model are created on first playback.
     this.speechWorkers.initializeTts((event: TtsWorkerEvent): void => {
       const type: string = event.type;
       if (type === 'stopped') {
@@ -488,6 +484,10 @@ struct Index {
     RuntimeMemoryManager.capture('应用启动');
     // 初始化 LLM 管理器（传入驻正确的沙箱路径）
     this.localLlmController.init(getContext().filesDir + '/models/llm');
+    this.localLlmController.startupCheck((msg: string): void => {
+      this.localLlmStatus = msg;
+      this.localLlmState = this.localLlmController.state;
+    });
     this.refreshLocalModelDetails();
     MemoryManager.init(getContext().filesDir).catch((e: Error): void => {
       console.error('OHOS_Memory: initialization failed=' + String(e));
@@ -528,27 +528,8 @@ struct Index {
       }
     }, 800);
     this.loadHistoryList();
-    // 后台预热 TTS 引擎（不依赖模型复制，可直接启动）
-    try {
-      nativeLib.startStreamingTtsWithSpeed('', this.prepareModelDir(), 1.0, () => {});
-    } catch (_) {}
-    // 异步复制模型 → 完成后预热 ASR 引擎
-    this.ensureAsrModels().then((): void => {
-      // 模型就绪后后台预热 ASR 引擎
-      try {
-        this.speechWorkers.prewarmAsr(this.prepareAsrModelDir(), this.prepareVadModelPath(),
-          (event: AsrPrewarmEvent): void => {
-          if (event.success) {
-            RuntimeMemoryManager.capture('ASR预热完成(' + event.durationMs + 'ms)', true);
-          } else {
-            console.warn('OHOS_load: ASR prewarm failed: ' + event.error);
-            RuntimeMemoryManager.capture('ASR预热失败', true);
-          }
-        });
-      } catch (_e) {
-        console.warn('OHOS_Native_ai_engine: ASR prewarm failed: ' + String(_e));
-      }
-    });
+    // Prepare sandbox files without constructing the ASR/VAD/TTS engines.
+    void this.prepareSpeechAssets();
     // 注册全双工 Action 回调（状态机 → ArkTS）
     try {
       nativeLib.setDuplexCallbacks((action: string, payload: string): void => {
@@ -556,12 +537,14 @@ struct Index {
         if (action === 'llm_request') {
           // 状态机要求调用 LLM → 清空 ASR 中间结果
           this.asrInterimText = '';
-          this.onLlmRequested(payload);
+          if (this.fullDuplexActive) this.onLlmRequested(payload);
+          else if (this.isRecording || this.asrStarting) this.handleAsrResult(payload, true);
         } else if (action === 'asr_interim') {
+          if (!this.asrStarting && !this.isRecording) return;
           this.asrInterimText = payload;
           this.logInfo = '🎤 识别中: ' + payload;
         } else if (action === 'stop_tts') {
-          this.speechWorkers.sendTtsCommand('stopTts');
+          this.stopSpeechPlayback();
         } else if (action === 'duck_tts') {
           this.speechWorkers.sendTtsCommand('duckTts');
         } else if (action === 'resume_tts') {
@@ -600,6 +583,8 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    if (!this.fullDuplexActive) this.stopSpeechPlayback();
+    this.stopAsrInternal();
     this.saveCurrentConversation();
     this.stopNetworkMonitor();
     this.localLlmController.cancelIdleRelease();
@@ -624,29 +609,25 @@ struct Index {
   }
 
   // ---------- 模型资源初始化 ----------
+  private prepareSpeechAssets(): Promise<void> {
+    if (!this.speechAssetsTask) {
+      this.speechAssetsTask = this.ensureAsrModels().then((): void => {
+        if (!this.modelsReady) this.speechAssetsTask = undefined;
+      });
+    }
+    return this.speechAssetsTask;
+  }
+
   private async ensureAsrModels(): Promise<void> {
     try {
       const context: common.UIAbilityContext = getContext() as common.UIAbilityContext;
       const installer: SpeechModelInstaller = new SpeechModelInstaller(context, this.getAbilityContext());
-      const sandboxDir: string = await installer.ensureInstalled();
+      await installer.ensureInstalled();
 
       this.modelsReady = true;
       const tElapsed: number = Date.now() - this._appStartTime;
       this.modelStatus = '模型已就绪';
       console.info('OHOS_load: models ready at +' + tElapsed + 'ms');
-      // 后台预热 TTS 引擎
-      try {
-        nativeLib.startStreamingTtsWithSpeed('', sandboxDir + '/tts', 1.0, () => {});
-        console.info('OHOS_load: TTS prewarm started');
-      } catch (_e) {
-        console.warn('OHOS_load: TTS prewarm failed: ' + String(_e));
-      }
-      // 后台检测本地 LLM 模型并预热
-      this.localLlmController.startupCheck((msg: string): void => {
-        this.localLlmStatus = msg;
-        this.localLlmState = this.localLlmController.state;
-        this.refreshLocalModelDetails();
-      });
     } catch (e) {
       console.error('OHOS_Native_ai_engine: Model error: ' + String(e));
       this.modelStatus = '模型加载失败: ' + String(e);
@@ -654,39 +635,81 @@ struct Index {
   }
 
   // ---------- ASR ----------
-  private async startAsr(): Promise<void> {
-    console.info('OHOS_FLOW: startAsr called, modelsReady=' + this.modelsReady +
-      ' workerExists=' + this.speechWorkers.hasAsrWorker +
-      ' fullDuplex=' + this.fullDuplexActive);
-    // 检查模型是否就绪
-    if (!this.modelsReady) {
-      this.logInfo = '⏳ 模型正在加载，请稍候…';
-      return;
-    }
+  private async startAsr(duplex: boolean): Promise<void> {
+    const requestId: number = ++this.asrRequestId;
+    const startedAt: number = Date.now();
+    const useSmallCtc: boolean = this.asrUseSmallCtc;
+    this.asrReadyMs = 0;
+    this.asrStarting = true;
+    this.fullDuplexActive = duplex;
+    this.asrInterimText = '';
+    if (!duplex) this.inputText = '';
+    this.lastFinalText = '';
+    console.info('OHOS_VOICE_READY: requested duplex=' + duplex);
     try {
       const at = abilityAccessCtrl.createAtManager();
       const perms: Array<Permissions> = ['ohos.permission.MICROPHONE'];
       const res = await at.requestPermissionsFromUser(getContext(), perms);
-      if (res.authResults[0] !== 0) { this.logInfo = '麦克风权限被拒绝'; return; }
+      if (requestId !== this.asrRequestId) return;
+      if (res.authResults[0] !== 0) {
+        this.finishAsr('麦克风权限被拒绝');
+        return;
+      }
+      await this.prepareSpeechAssets();
+      if (requestId !== this.asrRequestId) return;
+      if (!this.modelsReady) {
+        this.finishAsr('语音资源准备失败，请重试');
+        return;
+      }
+      // Both capture modes receive ASR results via the Native audio state machine.
+      nativeLib.startFullDuplex();
+      this.asrNativeSession = true;
+      this.asrWorkerRequested = true;
+      this.speechWorkers.startAsr(this.prepareAsrModelDir(), this.prepareVadModelPath(), useSmallCtc,
+        (event: AsrWorkerEvent): void => {
+          if (event.type === 'asr-stopped' || event.type === 'asr-worker-error') {
+            if (event.type === 'asr-worker-error') nativeLib.stopAssistant();
+            if (this.asrWorkerRequested) this.finishAsr(event.error ? '录音失败: ' + event.error : '录音已停止');
+          } else if (requestId === this.asrRequestId && event.type === 'asr-ready') {
+            this.asrStarting = false;
+            this.isRecording = true;
+            this.logInfo = '正在录音…';
+            if (duplex) {
+              this.fullDuplexState = nativeLib.getFullDuplexState() as string;
+              this.duplexTimer = setInterval((): void => {
+                this.fullDuplexState = nativeLib.getFullDuplexState() as string;
+              }, 500);
+            }
+            this.asrReadyMs = Date.now() - startedAt;
+            console.info('OHOS_VOICE_READY: listening after ' + this.asrReadyMs + 'ms');
+            RuntimeMemoryManager.capture('ASR运行中');
+          } else if (requestId === this.asrRequestId && event.type === 'asr-result') {
+            this.handleAsrResult(event.text, event.isFinal);
+          }
+        });
     } catch (e) {
-      console.error('OHOS_Native_ai_engine: Index startAsr permission error: ' + String(e));
-      this.logInfo = '权限申请失败'; return;
+      if (requestId === this.asrRequestId) this.finishAsr('录音启动失败: ' + String(e));
     }
-    this.speechWorkers.startAsr(this.prepareAsrModelDir(), this.prepareVadModelPath(),
-      (event: AsrWorkerEvent): void => {
-        console.info('OHOS_Native_ai_engine: Index received worker msg: ' + event.type);
-        if (event.type === 'asr-result') {
-          this.handleAsrResult(event.text, event.isFinal);
-        } else if (event.type === 'asr-stopped') {
-          this.isRecording = false;
-          this.logInfo = event.error ? '❌ ' + event.error : '录音已停止';
-        }
-      });
-    this.isRecording = true;
-    this.logInfo = '正在录音…';
-    setTimeout((): void => {
-      RuntimeMemoryManager.capture('ASR运行中');
-    }, 500);
+  }
+
+  private stopDuplex(): void {
+    if (this.asrNativeSession) {
+      this.asrNativeSession = false;
+      nativeLib.stopFullDuplex();
+    }
+    this.fullDuplexActive = false;
+    this.fullDuplexState = 'IDLE';
+    clearInterval(this.duplexTimer);
+  }
+
+  private finishAsr(message: string): void {
+    this.stopDuplex();
+    this.asrStarting = false;
+    this.asrStopping = false;
+    this.asrWorkerRequested = false;
+    this.isRecording = false;
+    this.asrInterimText = '';
+    this.logInfo = message;
   }
 
   private lastFinalText: string = '';
@@ -765,6 +788,7 @@ struct Index {
   }
 
   private handleAppBackground(): void {
+    if (this.asrStarting && this.asrWorkerRequested) this.stopAsrInternal();
     if (this.localLlmController.releaseIfIdle()) {
       this.localLlmState = this.localLlmController.state;
     }
@@ -1065,7 +1089,6 @@ struct Index {
         return;
       }
       this.lastFinalText = text;
-      this.isRecording = false;
       // 全双工模式：状态机通过 setDuplexCallbacks → 'llm_request' 触发 LLM 调用
       // 不需要在此处调用 sendTextMsg
       if (!this.fullDuplexActive) {
@@ -1084,6 +1107,15 @@ struct Index {
     console.info('OHOS_ai_STARTTTS: textLen=' + text.length + ' worker=' +
       this.speechWorkers.hasTtsWorker + ' pending=' + this.ttsPendingCount);
     if (!text) return;
+    if (!this.modelsReady) {
+      const epoch: number = this.speechPlaybackEpoch;
+      this.prepareSpeechAssets().then((): void => {
+        if (epoch !== this.speechPlaybackEpoch) return;
+        if (this.modelsReady) this.startTts(text);
+        else this.logInfo = '语音资源准备失败，请重试朗读';
+      });
+      return;
+    }
     this.cancelTtsIdleRelease();
     RuntimeMemoryManager.capture('TTS启动前');
 
@@ -1099,26 +1131,35 @@ struct Index {
   }
 
   // ---------- UI 交互 ----------
-  // 停止 ASR 但不影响 isRecording 状态
+  private stopSpeechPlayback(): void {
+    ++this.speechPlaybackEpoch;
+    this.speechWorkers.sendTtsCommand('stopTts');
+  }
+
   private stopAsrInternal(): void {
-    this.speechWorkers.stopAsr();
+    if (this.asrStopping || (!this.asrStarting && !this.asrWorkerRequested)) return;
+    ++this.asrRequestId;
+    if (this.fullDuplexActive) this.stopSpeechPlayback();
+    this.stopDuplex();
+    this.asrStarting = false;
+    this.isRecording = false;
+    this.asrInterimText = '';
+    if (this.asrWorkerRequested) {
+      this.asrStopping = true;
+      try {
+        this.speechWorkers.stopAsr();
+      } catch (e) {
+        this.finishAsr('录音停止失败: ' + String(e));
+      }
+    } else {
+      this.finishAsr('已取消录音');
+    }
   }
 
   private toggleRecord(): void {
-    if (this.isRecording) {
-      this.speechWorkers.stopAsr();
-      this.isRecording = false;
-      this.logInfo = '已停止录音';
-    } else {
-      if (!this.modelsReady) {
-        this.logInfo = this.modelStatus ? '⏳ ' + this.modelStatus : '⏳ 模型加载中…';
-        return;
-      }
-      this.inputText = ''; // 清空输入框，准备显示实时识别结果
-      this.lastFinalText = ''; // 重置去重状态
-      this.logInfo = '🎤 录音中…';
-      this.startAsr();
-    }
+    if (this.asrStopping) return;
+    if (this.isRecording || this.asrStarting) this.stopAsrInternal();
+    else void this.startAsr(false);
   }
 
   private lastAssistantReply(): string {
@@ -1213,7 +1254,7 @@ struct Index {
 
     if (result.effect === 'stop_tts') {
       try {
-        this.speechWorkers.sendTtsCommand('stopTts');
+        this.stopSpeechPlayback();
       } catch (e) {
         console.warn('OHOS_SKILL: stop TTS post failed=' + String(e));
       }
@@ -1612,6 +1653,7 @@ struct Index {
     if (this.tryHandleLocalSkill(text, true)) return;
     this.conversationController.ensureCurrentConversationId();
     const reqConvId: string = this.conversationController.currentConversationId;
+    const voiceRequestId: number = this.asrRequestId;
     const llmStartTime: number = Date.now();
     // TTS 在完整回复生成后才开始，上一条 assistant 回复已在上下文控制器中。
     // 打断后继续使用原始 ASR 文本，不能再次把旧回复伪装成 user 内容。
@@ -1669,8 +1711,10 @@ struct Index {
         this.scrollToBottom();
         this.saveCurrentConversation();
         // 整段文本一次性送 TTS，不分句（避免句间停顿）
-        if (fullText) this.startTts(fullText);
-        nativeLib.notifyDuplexEvent('llm_complete', fullText || '');
+        if (this.fullDuplexActive && this.asrRequestId === voiceRequestId) {
+          if (fullText) this.startTts(fullText);
+          nativeLib.notifyDuplexEvent('llm_complete', fullText || '');
+        }
       },
       (source: string): void => {
         if (!this.conversationController.isCurrent(reqConvId)) return;
@@ -1842,6 +1886,8 @@ struct Index {
 
   // ---------- 语音坞展示映射（不改变 Native 状态机） ----------
   private voiceStateLabel(): string {
+    if (this.asrStarting) return '正在准备麦克风';
+    if (this.asrStopping) return '正在停止录音';
     if (!this.fullDuplexActive) return this.isRecording ? '正在录音' : '准备就绪';
     switch (this.fullDuplexState) {
       case 'LISTENING': return this.asrInterimText ? '正在识别' : '正在聆听';
@@ -1855,8 +1901,10 @@ struct Index {
   }
 
   private voiceStateHint(): string {
+    if (this.asrStarting) return '请等到录音就绪再开口';
+    if (this.asrStopping) return '正在释放麦克风';
     if (!this.fullDuplexActive) {
-      return this.isRecording ? '说完后点击停止' : '点击麦克风开始说话';
+      return this.isRecording ? '停顿后自动发送' : '点击麦克风开始说话';
     }
     switch (this.fullDuplexState) {
       case 'LISTENING': return this.asrInterimText ? '正在把你的话变成文字' : '直接说话即可';
@@ -1877,6 +1925,7 @@ struct Index {
   }
 
   private voiceTranscript(): string {
+    if (this.asrStarting) return '麦克风就绪后即可说话';
     if (this.asrInterimText.trim()) return this.asrInterimText.trim();
     if (this.fullDuplexState === 'LLM_WAITING') return '已经听清了，正在准备回答…';
     if (this.fullDuplexState === 'TTS_PLAYING') return '正在朗读回复，你可以直接开口打断';
@@ -1885,7 +1934,7 @@ struct Index {
   }
 
   private shouldShowVoiceDock(): boolean {
-    return this.fullDuplexActive || this.isRecording || this.asrInterimText.length > 0;
+    return this.asrStarting || this.asrStopping || this.fullDuplexActive || this.isRecording || this.asrInterimText.length > 0;
   }
 
   private shouldShowNotice(): boolean {
@@ -3050,6 +3099,16 @@ struct Index {
 
         Blank()
 
+        if (this.isRecording && this.asrInterimText.trim().length > 0 &&
+            (!this.fullDuplexActive || this.fullDuplexState === 'LISTENING' || this.fullDuplexState === 'ASR_PROCESSING')) {
+          Button('说完发送')
+            .height(38)
+            .margin({ right: 10 })
+            .backgroundColor('#EAF7F4')
+            .fontColor('#25443D')
+            .onClick((): void => { nativeLib.finishAsrUtterance(); })
+        }
+
         Button() {
           Text(this.fullDuplexActive ? '×' : (this.isRecording ? '■' : '●'))
             .fontSize(this.fullDuplexActive ? 24 : 15).fontColor('#FFFFFF').fontWeight('500')
@@ -3091,6 +3150,26 @@ struct Index {
   @Builder
   BottomInput(): void {
     Column() {
+      if (this.asrCtcAvailable) {
+        Row({ space: 8 }) {
+          Button(this.asrUseSmallCtc ? 'ASR 对照 · 小模型' : 'ASR 对照 · 原模型')
+            .fontSize(12)
+            .height(30)
+            .backgroundColor('#EAF7F4')
+            .fontColor('#25443D')
+            .enabled(!this.asrStarting && !this.asrStopping && !this.isRecording)
+            .onClick((): void => {
+              this.asrUseSmallCtc = !this.asrUseSmallCtc;
+              this.asrReadyMs = 0;
+            })
+          if (this.asrReadyMs > 0) {
+            Text('开麦 ' + (this.asrReadyMs / 1000).toFixed(2) + ' 秒')
+              .fontSize(11).fontColor('#54736C')
+          }
+        }
+        .width('100%').margin({ bottom: 6 })
+      }
+
       if (this.shouldShowNotice()) {
         Row({ space: 7 }) {
           Circle().width(6).height(6).fill('#D29A52')

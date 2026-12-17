@@ -3,6 +3,7 @@ import worker, { MessageEvents } from '@ohos.worker';
 export interface TtsWorkerEvent {
   type: string;
   reason: string;
+  epoch: number;
 }
 
 export interface AsrWorkerEvent {
@@ -32,7 +33,8 @@ export class SpeechWorkerCoordinator {
       instance.onmessage = (message: MessageEvents): void => {
         this.ttsEventCallback?.({
           type: message.data['msgType'] as string,
-          reason: (message.data['reason'] as string) || ''
+          reason: (message.data['reason'] as string) || '',
+          epoch: (message.data['epoch'] as number) ?? -1
         });
       };
       this.ttsWorker = instance;
@@ -43,10 +45,10 @@ export class SpeechWorkerCoordinator {
     }
   }
 
-  startTts(text: string, modelDir: string, speed: number): boolean {
+  startTts(text: string, modelDir: string, speed: number, epoch: number, streaming: boolean): boolean {
     if (!this.ensureTtsWorker()) return false;
     try {
-      this.ttsWorker?.postMessage({ msgType: 'startTts', text, modelDir, speed });
+      this.ttsWorker?.postMessage({ msgType: 'startTts', text, modelDir, speed, epoch, streaming });
       return true;
     } catch (error) {
       console.error('OHOS_FLOW: startTts worker post failed=' + String(error));
@@ -55,11 +57,11 @@ export class SpeechWorkerCoordinator {
     }
   }
 
-  sendTtsCommand(command: string): void {
-    this.ttsWorker?.postMessage({ msgType: command });
+  sendTtsCommand(command: string, epoch: number = -1): void {
+    this.ttsWorker?.postMessage({ msgType: command, epoch });
   }
 
-  startAsr(modelDir: string, vadModelPath: string, useSmallCtc: boolean,
+  startAsr(modelDir: string, vadModelPath: string, useParaformer: boolean,
     onEvent: (event: AsrWorkerEvent) => void): void {
     if (!this.asrWorker) {
       this.asrWorker = new worker.ThreadWorker(
@@ -80,11 +82,15 @@ export class SpeechWorkerCoordinator {
       this.asrWorker = undefined;
       onEvent({ type: 'asr-worker-error', text: '', isFinal: false, error: error.message });
     };
-    instance.postMessage({ msgType: 'startAsr', asrModelDir: modelDir, vadModelPath, useSmallCtc });
+    instance.postMessage({ msgType: 'startAsr', asrModelDir: modelDir, vadModelPath, useParaformer });
   }
 
   stopAsr(): void {
     this.asrWorker?.postMessage({ msgType: 'stopAsr' });
+  }
+
+  finishAsrUtterance(): void {
+    this.asrWorker?.postMessage({ msgType: 'finishAsrUtterance' });
   }
 
   releaseTtsRenderer(): void {

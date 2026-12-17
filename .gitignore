@@ -16,6 +16,7 @@ entry/oh_modules/
 .local/
 local.properties
 platforms/android/.gradle/
+platforms/android/.kotlin/
 platforms/android/.deps/
 platforms/android/local.properties
 platforms/android/**/.externalNativeBuild/
@@ -91,6 +92,10 @@ entry/src/main/cpp/third_party/llama.cpp.local-backup/
 /scripts/run_voice_regression.ps1
 /scripts/test_tts_chunks.sh
 /scripts/verify_tts_flow.sh
+
+# Python bytecode
+__pycache__/
+*.pyc
 
 # Logs and temporary files
 *.log

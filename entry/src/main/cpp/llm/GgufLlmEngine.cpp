@@ -17,6 +17,11 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#ifdef NATIVEAI_MNN_DATASET
+#include <memory>
+#include <streambuf>
+#include "llm/llm.hpp"
+#endif
 
 #if defined(OHOS_GGML_CPU_VARIANTS)
 #include <dlfcn.h>
@@ -333,6 +338,22 @@ bool GgufLlmEngine::Init(const LlmConfig& config) {
     return true;
 }
 
+bool GgufLlmEngine::InitMnnDataset(const std::string& configPath) {
+#ifdef NATIVEAI_MNN_DATASET
+    std::lock_guard<std::mutex> lock(m_engineMutex);
+    if (!FileExists(configPath) || m_initialized.load()) return false;
+    std::unique_ptr<MNN::Transformer::Llm, decltype(&MNN::Transformer::Llm::destroy)> model(
+        MNN::Transformer::Llm::createLLM(configPath), MNN::Transformer::Llm::destroy);
+    if (!model || !model->load()) return false;
+    m_mnnDataset = model.release();
+    m_initialized.store(true);
+    return true;
+#else
+    (void)configPath;
+    return false;
+#endif
+}
+
 void GgufLlmEngine::Release() {
     CancelGeneration();
     {
@@ -341,6 +362,13 @@ void GgufLlmEngine::Release() {
     }
     std::lock_guard<std::mutex> lock(m_engineMutex);
     m_initialized.store(false);
+    m_cachedTokens.clear();
+#ifdef NATIVEAI_MNN_DATASET
+    if (m_mnnDataset) {
+        MNN::Transformer::Llm::destroy(m_mnnDataset);
+        m_mnnDataset = nullptr;
+    }
+#endif
     if (m_context) {
         llama_free(m_context);
         m_context = nullptr;
@@ -360,6 +388,15 @@ void GgufLlmEngine::CancelGeneration() {
     m_abortRequested.store(true);
 }
 
+void GgufLlmEngine::InvalidatePromptCache() {
+    m_promptCacheInvalidated.store(true);
+    std::unique_lock<std::mutex> lock(m_engineMutex, std::try_to_lock);
+    if (lock.owns_lock()) {
+        if (m_context) llama_memory_clear(llama_get_memory(m_context), true);
+        m_cachedTokens.clear();
+    }
+}
+
 void GgufLlmEngine::SaveInterruptedContext() {
     std::lock_guard<std::mutex> lock(m_contextMutex);
     m_interruptedPartialText = m_partialResponse;
@@ -374,7 +411,10 @@ bool GgufLlmEngine::AbortCallback(void* data) {
 }
 
 void GgufLlmEngine::GenerationFinished() {
-    m_activeGenerations.fetch_sub(1);
+    {
+        std::lock_guard<std::mutex> activeLock(m_activeMutex);
+        m_activeGenerations.fetch_sub(1);
+    }
     m_activeCv.notify_all();
 }
 
@@ -448,14 +488,20 @@ void GgufLlmEngine::CallStreaming(
     const std::vector<std::pair<std::string, std::string>>& messages,
     LlmStreamCallback onToken,
     LlmCompleteCallback onComplete) {
+    CallStreaming(messages, std::move(onToken), std::move(onComplete), false);
+}
+
+void GgufLlmEngine::CallStreaming(
+    const std::vector<std::pair<std::string, std::string>>& messages,
+    LlmStreamCallback onToken, LlmCompleteCallback onComplete, bool evaluation, bool reuseEvaluationPrefix) {
     if (!m_initialized.load()) {
         if (onComplete) onComplete("", false);
         return;
     }
     m_activeGenerations.fetch_add(1);
-    std::thread([this, messages, onToken = std::move(onToken),
+    std::thread([this, messages, evaluation, reuseEvaluationPrefix, onToken = std::move(onToken),
                  onComplete = std::move(onComplete)]() mutable {
-        RunStreaming(messages, std::move(onToken), std::move(onComplete));
+        RunStreaming(messages, std::move(onToken), std::move(onComplete), evaluation, reuseEvaluationPrefix);
     }).detach();
 }
 
@@ -472,10 +518,83 @@ void GgufLlmEngine::CallStreamingBlocking(
     RunStreaming(messages, std::move(onToken), std::move(onComplete));
 }
 
+#ifdef NATIVEAI_MNN_DATASET
+namespace {
+class MnnDatasetOutput final : public std::streambuf {
+public:
+    explicit MnnDatasetOutput(std::function<void(const char*, size_t)> write) : write_(std::move(write)) {}
+
+protected:
+    std::streamsize xsputn(const char* data, std::streamsize count) override {
+        if (count > 0) write_(data, static_cast<size_t>(count));
+        return count;
+    }
+    int_type overflow(int_type value) override {
+        if (!traits_type::eq_int_type(value, traits_type::eof())) {
+            const char byte = traits_type::to_char_type(value);
+            write_(&byte, 1);
+        }
+        return traits_type::not_eof(value);
+    }
+
+private:
+    std::function<void(const char*, size_t)> write_;
+};
+}
+
+void GgufLlmEngine::RunMnnDataset(
+    const std::vector<std::pair<std::string, std::string>>& messages,
+    const LlmStreamCallback& onToken, const LlmCompleteCallback& onComplete) {
+    std::string text;
+    bool ok = false;
+    try {
+        m_abortRequested.store(false);
+        m_mnnDataset->reset();
+        auto tokens = m_mnnDataset->tokenizer_encode(QwenFallbackPrompt(messages, ""));
+        // Match the Qwen2.5 GGUF preset's 1K context and prompt truncation.
+        constexpr size_t maxPrompt = 1024 - 160;
+        constexpr size_t prefix = 64;
+        if (tokens.size() > maxPrompt) {
+            tokens.erase(tokens.begin() + prefix, tokens.end() - (maxPrompt - prefix));
+        }
+        if (!tokens.empty()) {
+            std::string pending;
+            bool open = true;
+            MnnDatasetOutput buffer([&](const char* bytes, size_t count) {
+                if (!open || m_abortRequested.load()) return;
+                pending.append(bytes, count);
+                const size_t complete = CompleteUtf8PrefixLength(pending);
+                if (!complete) return;
+                const std::string piece = pending.substr(0, complete);
+                pending.erase(0, complete);
+                text += piece;
+                if (onToken) open = onToken(piece);
+            });
+            std::ostream output(&buffer);
+            using Status = MNN::Transformer::LlmStatus;
+            m_mnnDataset->response(tokens, &output, "", 96);
+            const auto status = m_mnnDataset->getContext()->status;
+            ok = open && !m_abortRequested.load() && pending.empty() &&
+                status != Status::INTERNAL_ERROR && status != Status::TIMEOUT && status != Status::USER_CANCEL;
+        }
+    } catch (const std::exception& error) {
+        ENGINE_LOG_ERROR("MNN dataset generation failed: " ENGINE_PUBLIC_FORMAT "s", error.what());
+    }
+    if (onComplete) onComplete(ok ? text : "MNN inference failed", ok);
+}
+#endif
+
 void GgufLlmEngine::RunStreaming(
     const std::vector<std::pair<std::string, std::string>>& messages,
-    LlmStreamCallback onToken, LlmCompleteCallback onComplete) {
+    LlmStreamCallback onToken, LlmCompleteCallback onComplete, bool evaluation, bool reuseEvaluationPrefix) {
     std::lock_guard<std::mutex> engineLock(m_engineMutex);
+#ifdef NATIVEAI_MNN_DATASET
+    if (m_mnnDataset) {
+        RunMnnDataset(messages, onToken, onComplete);
+        GenerationFinished();
+        return;
+    }
+#endif
     if (!m_initialized.load() || !m_context || !m_vocab) {
         if (onComplete) onComplete("", false);
         GenerationFinished();
@@ -483,8 +602,14 @@ void GgufLlmEngine::RunStreaming(
     }
 
     m_abortRequested.store(false);
-    llama_memory_clear(llama_get_memory(m_context), true);
-    const int requestedDiagnosticSteps = m_diagnosticDecodeTokens.exchange(0);
+    const int requestedDiagnosticSteps = evaluation ? 0 : m_diagnosticDecodeTokens.exchange(0);
+    const bool reusePrefix = requestedDiagnosticSteps == 0 && (!evaluation || reuseEvaluationPrefix);
+    const auto memory = llama_get_memory(m_context);
+    const auto clearCache = [&]() {
+        llama_memory_clear(memory, true);
+        m_cachedTokens.clear();
+    };
+    if (m_promptCacheInvalidated.exchange(false) || !reusePrefix) clearCache();
     {
         std::lock_guard<std::mutex> lock(m_contextMutex);
         m_partialResponse.clear();
@@ -494,6 +619,7 @@ void GgufLlmEngine::RunStreaming(
     std::vector<int> promptTokens;
     const std::string prompt = BuildPrompt(messages);
     if (!Tokenize(prompt, promptTokens) || promptTokens.empty()) {
+        clearCache();
         ENGINE_LOG_ERROR("GGUF prompt tokenization failed");
         if (onComplete) onComplete("", false);
         GenerationFinished();
@@ -516,7 +642,22 @@ void GgufLlmEngine::RunStreaming(
 
     bool inferenceOk = true;
     const auto prefillStart = std::chrono::steady_clock::now();
-    for (size_t offset = 0; offset < promptTokens.size() && !m_abortRequested.load();
+    size_t reused = 0;
+    if (reusePrefix && !m_cachedTokens.empty()) {
+        // Replay the final prompt token to produce logits even on an exact hit.
+        const size_t limit = std::min(m_cachedTokens.size(), promptTokens.size() - 1);
+        const auto end = promptTokens.begin() + limit;
+        reused = static_cast<size_t>(std::mismatch(promptTokens.begin(), end, m_cachedTokens.begin()).first -
+                                     promptTokens.begin());
+        if (reused == 0 || !llama_memory_seq_rm(memory, 0, static_cast<llama_pos>(reused), -1) ||
+            llama_memory_seq_pos_max(memory, 0) != static_cast<llama_pos>(reused) - 1) {
+            clearCache();
+            reused = 0;
+        } else {
+            m_cachedTokens.resize(reused);
+        }
+    }
+    for (size_t offset = reused; offset < promptTokens.size() && !m_abortRequested.load();
          offset += static_cast<size_t>(m_batchTokens)) {
         const size_t count = std::min(static_cast<size_t>(m_batchTokens), promptTokens.size() - offset);
         llama_batch batch = llama_batch_get_one(
@@ -529,6 +670,10 @@ void GgufLlmEngine::RunStreaming(
             }
             break;
         }
+        if (reusePrefix) {
+            m_cachedTokens.insert(m_cachedTokens.end(), promptTokens.begin() + offset,
+                                  promptTokens.begin() + offset + count);
+        }
     }
 
     const auto prefillEnd = std::chrono::steady_clock::now();
@@ -537,6 +682,10 @@ void GgufLlmEngine::RunStreaming(
     MetricsCollector::Record(
         MetricType::LlmPromptTokens, static_cast<double>(promptTokens.size()));
     MetricsCollector::Record(MetricType::LlmPrefillMs, prefillMs);
+    ENGINE_LOG_INFO(
+        "GGUF prefix: total=" ENGINE_PUBLIC_FORMAT "zu reused=" ENGINE_PUBLIC_FORMAT
+        "zu prefill=" ENGINE_PUBLIC_FORMAT ".3f ms",
+        promptTokens.size(), reused, prefillMs);
 
     llama_token diagnosticToken = LLAMA_TOKEN_NULL;
     if (requestedDiagnosticSteps > 0) {
@@ -557,13 +706,16 @@ void GgufLlmEngine::RunStreaming(
     llama_sampler* sampler = nullptr;
     if (diagnosticToken == LLAMA_TOKEN_NULL && inferenceOk && !m_abortRequested.load()) {
         sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
-        llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40));
-        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.9f, 1));
-        // Suppress short self-reinforcing loops without materially increasing
-        // decode cost. Apply after top-k/top-p as recommended by llama.cpp.
-        llama_sampler_chain_add(sampler, llama_sampler_init_penalties(64, 1.10f, 0.0f, 0.0f));
-        llama_sampler_chain_add(sampler, llama_sampler_init_temp(std::max(0.05f, m_config.temperature)));
-        llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+        if (evaluation) {
+            llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
+        } else {
+            llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40));
+            llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.9f, 1));
+            // Suppress short self-reinforcing loops after top-k/top-p.
+            llama_sampler_chain_add(sampler, llama_sampler_init_penalties(64, 1.10f, 0.0f, 0.0f));
+            llama_sampler_chain_add(sampler, llama_sampler_init_temp(std::max(0.05f, m_config.temperature)));
+            llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+        }
     }
 
     std::string fullText;
@@ -572,9 +724,10 @@ void GgufLlmEngine::RunStreaming(
     auto firstTokenTime = start;
     const int available = m_contextTokens - static_cast<int>(promptTokens.size());
     const int requestedLimit = diagnosticToken != LLAMA_TOKEN_NULL
-        ? requestedDiagnosticSteps : m_maxNewTokens;
+        ? requestedDiagnosticSteps : (evaluation ? 96 : m_maxNewTokens);
     const int generationLimit = std::max(0, std::min(requestedLimit, available));
     int generatedTokens = 0;
+    bool consumerStopped = false;
     for (int step = 0;
          (sampler || diagnosticToken != LLAMA_TOKEN_NULL) &&
          step < generationLimit && !m_abortRequested.load(); ++step) {
@@ -605,7 +758,10 @@ void GgufLlmEngine::RunStreaming(
                     // token and caused avoidable quadratic memory traffic.
                     m_partialResponse += visiblePiece;
                 }
-                if (onToken && !onToken(visiblePiece)) break;
+                if (onToken && !onToken(visiblePiece)) {
+                    consumerStopped = true;
+                    break;
+                }
             }
         }
 
@@ -618,6 +774,7 @@ void GgufLlmEngine::RunStreaming(
             }
             break;
         }
+        if (reusePrefix) m_cachedTokens.push_back(token);
     }
     if (sampler) llama_sampler_free(sampler);
 
@@ -637,6 +794,7 @@ void GgufLlmEngine::RunStreaming(
         fullText.size(), m_abortRequested.load() ? 1 : 0);
 
     const bool completed = inferenceOk && !m_abortRequested.load() && !fullText.empty();
+    if (m_promptCacheInvalidated.exchange(false) || !reusePrefix || !completed || consumerStopped) clearCache();
     if (onComplete) onComplete(fullText, completed);
     GenerationFinished();
 }

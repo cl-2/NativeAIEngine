@@ -63,6 +63,7 @@ import {
   ConversationSessionItem
 } from '../controllers/ConversationSessionController';
 import { SpeechModelInstaller } from '../services/SpeechModelInstaller';
+import { StreamingReplySpeech } from '../utils/StreamingReplySpeech';
 import {
   AsrWorkerEvent,
   SpeechWorkerCoordinator,
@@ -152,14 +153,15 @@ struct Index {
   @State modelsReady: boolean = false;
   @State private asrStarting: boolean = false;
   @State private asrStopping: boolean = false;
-  @State private asrCtcAvailable: boolean = false;
-  @State private asrUseSmallCtc: boolean = false;
+  @State private asrParaformerAvailable: boolean = false;
+  @State private asrUseParaformer: boolean = false;
   @State private asrReadyMs: number = 0;
   private asrRequestId: number = 0;
   private asrWorkerRequested: boolean = false;
   private asrNativeSession: boolean = false;
   private speechAssetsTask?: Promise<void>;
   private speechPlaybackEpoch: number = 0;
+  private activeReplySpeech?: StreamingReplySpeech;
 
   // 全双工模式状态
   @State fullDuplexActive: boolean = false;
@@ -446,30 +448,28 @@ struct Index {
 
   // ---------- 生命周期 ----------
   aboutToAppear(): void {
-    const ctcDir: string = this.prepareAsrModelDir() + '/small-ctc';
+    const paraformerDir: string = this.prepareAsrModelDir() + '/paraformer';
     try {
-      this.asrCtcAvailable = fileIo.statSync(ctcDir + '/model.int8.onnx').size === 26342340 &&
-        fileIo.statSync(ctcDir + '/tokens.txt').size === 13366;
+      this.asrParaformerAvailable = fileIo.statSync(paraformerDir + '/model.int8.onnx').size > 0 &&
+        fileIo.statSync(paraformerDir + '/tokens.txt').size > 0;
     } catch (_) {
-      this.asrCtcAvailable = false;
+      this.asrParaformerAvailable = false;
     }
-    if (this.asrCtcAvailable) {
-      try {
-        this.asrUseSmallCtc = fileIo.statSync(ctcDir + '/model.optimized.ort').size > 0;
-      } catch (_) {}
-    }
+    this.asrUseParaformer = this.asrParaformerAvailable;
     // Register playback events. The Worker and model are created on first playback.
     this.speechWorkers.initializeTts((event: TtsWorkerEvent): void => {
       const type: string = event.type;
       if (type === 'stopped') {
+        if (event.epoch !== this.speechPlaybackEpoch) return;
         const reason: string = event.reason;
+        if (reason === 'interrupted' && this.ttsPendingCount > 0) return;
         this.ttsPendingCount = 0;
         this.logInfo = 'TTS stopped';
-        RuntimeMemoryManager.capture(reason === 'interrupted' ? 'TTS打断后' : 'TTS播放完成');
-        this.scheduleTtsIdleRelease();
         if (this.fullDuplexActive) {
           nativeLib.notifyDuplexEvent(reason === 'interrupted' ? 'tts_stopped' : 'tts_complete', '');
         }
+        RuntimeMemoryManager.capture(reason === 'interrupted' ? 'TTS打断后' : 'TTS播放完成');
+        this.scheduleTtsIdleRelease();
       }
       if (type === 'rendererReleased') {
         RuntimeMemoryManager.capture('TTS引擎与渲染器释放后');
@@ -552,9 +552,7 @@ struct Index {
         } else if (action === 'overlap_start') {
           // 全双工：用户说话时 AI 继续播放，同时捕获用户语音
           console.info('OHOS_FD: overlap START - user speaking during AI response');
-          // 当前架构在整段 LLM 回复完成后才启动 TTS，因此被打断的回复已经存在
-          // 于 LLM 上下文控制器。不要再把同一回复拼进下一条 user prompt，否则小模型会
-          // 被重复答案强烈锚定并在后续轮次持续复读。
+          // 下一轮只提交新的 ASR 文本。不要把已播报的回答拼成用户输入。
           this.llmInterruptedContext = '';
           this.logInfo = '🔊 已听到您的输入，听完后继续…';
         } else if (action === 'overlap_end') {
@@ -638,7 +636,7 @@ struct Index {
   private async startAsr(duplex: boolean): Promise<void> {
     const requestId: number = ++this.asrRequestId;
     const startedAt: number = Date.now();
-    const useSmallCtc: boolean = this.asrUseSmallCtc;
+    const useParaformer: boolean = this.asrUseParaformer;
     this.asrReadyMs = 0;
     this.asrStarting = true;
     this.fullDuplexActive = duplex;
@@ -665,7 +663,7 @@ struct Index {
       nativeLib.startFullDuplex();
       this.asrNativeSession = true;
       this.asrWorkerRequested = true;
-      this.speechWorkers.startAsr(this.prepareAsrModelDir(), this.prepareVadModelPath(), useSmallCtc,
+      this.speechWorkers.startAsr(this.prepareAsrModelDir(), this.prepareVadModelPath(), useParaformer,
         (event: AsrWorkerEvent): void => {
           if (event.type === 'asr-stopped' || event.type === 'asr-worker-error') {
             if (event.type === 'asr-worker-error') nativeLib.stopAssistant();
@@ -682,7 +680,12 @@ struct Index {
             }
             this.asrReadyMs = Date.now() - startedAt;
             console.info('OHOS_VOICE_READY: listening after ' + this.asrReadyMs + 'ms');
-            RuntimeMemoryManager.capture('ASR运行中');
+            RuntimeMemoryManager.capture('麦克风已就绪');
+          } else if (requestId === this.asrRequestId && duplex && event.type === 'asr-engine-ready') {
+            // The mic is already retaining audio. Load TTS while the user is
+            // speaking and keep model initialization off the ASR startup path.
+            this.cancelTtsIdleRelease();
+            nativeLib.preloadTtsEngine(this.prepareModelDir());
           } else if (requestId === this.asrRequestId && event.type === 'asr-result') {
             this.handleAsrResult(event.text, event.isFinal);
           }
@@ -750,6 +753,9 @@ struct Index {
 
   private scheduleTtsIdleRelease(): void {
     this.cancelTtsIdleRelease();
+    // An open voice session is likely to speak again. Voice shutdown and
+    // memory pressure still reclaim the model.
+    if (this.fullDuplexActive) return;
     this.ttsIdleReleaseTimer = setTimeout((): void => {
       this.ttsIdleReleaseTimer = -1;
       if (this.ttsPendingCount > 0 || this.fullDuplexState === 'TTS_PLAYING') return;
@@ -826,6 +832,8 @@ struct Index {
     onToken: (token: string) => void,
     onComplete: (fullText: string) => void
   ): void {
+    const conversationId: string = this.conversationController.currentConversationId;
+    const speech: StreamingReplySpeech | undefined = this.activeReplySpeech;
     const historyJson: string = JSON.stringify(this.buildLlmPrelude(text));
     const callbacks: LocalLlmRuntimeCallbacks = {
       onStatus: (message: string, state: string): void => {
@@ -836,7 +844,8 @@ struct Index {
         this.localLlmState = state;
       },
       appendContext: (userText: string, assistantText: string): void => {
-        this.llmContext.append(userText, assistantText);
+        if (this.conversationController.isCurrent(conversationId) &&
+          (!speech || this.activeReplySpeech === speech)) this.llmContext.append(userText, assistantText);
       },
       shouldReleaseAfterRequest: (): boolean => !this.useLocalLlm && this.isOnline,
       onReleased: (state: string): void => {
@@ -1015,6 +1024,8 @@ struct Index {
     onComplete: (fullText: string) => void,
     onRoute?: (source: string) => void
   ): void {
+    const conversationId: string = this.conversationController.currentConversationId;
+    const speech: StreamingReplySpeech | undefined = this.activeReplySpeech;
     this.llmRequestOrchestrator.execute({
       mode: this.llmRoutingMode,
       userText,
@@ -1038,7 +1049,8 @@ struct Index {
         return [...this.buildLlmPrelude(text, true), userMsg];
       },
       appendContext: (text: string, assistantText: string): void => {
-        this.llmContext.append(text, assistantText);
+        if (this.conversationController.isCurrent(conversationId) &&
+          (!speech || this.activeReplySpeech === speech)) this.llmContext.append(text, assistantText);
       },
       scheduleLocalRelease: (): void => this.scheduleLocalLlmRelease(),
       captureMemory: (label: string): void => {
@@ -1103,37 +1115,65 @@ struct Index {
   }
 
   // ---------- TTS ----------
-  private startTts(text: string): void {
+  private startTts(text: string, streaming: boolean = false): boolean {
     console.info('OHOS_ai_STARTTTS: textLen=' + text.length + ' worker=' +
       this.speechWorkers.hasTtsWorker + ' pending=' + this.ttsPendingCount);
-    if (!text) return;
+    if (!text) return false;
     if (!this.modelsReady) {
+      if (streaming) return false;
       const epoch: number = this.speechPlaybackEpoch;
       this.prepareSpeechAssets().then((): void => {
         if (epoch !== this.speechPlaybackEpoch) return;
         if (this.modelsReady) this.startTts(text);
         else this.logInfo = '语音资源准备失败，请重试朗读';
       });
-      return;
+      return false;
     }
     this.cancelTtsIdleRelease();
-    RuntimeMemoryManager.capture('TTS启动前');
 
+    const first: boolean = this.ttsPendingCount === 0;
+    if (first) RuntimeMemoryManager.capture('TTS启动前');
+    if (!this.speechWorkers.startTts(text, this.prepareModelDir(), this.speed,
+      this.speechPlaybackEpoch, streaming)) return false;
     this.ttsPendingCount++;
-    // TTS Worker 内部已按流水线处理多句，完成后发一次 'stopped'
-    if (this.speechWorkers.startTts(text, this.prepareModelDir(), this.speed)) {
-      if (this.fullDuplexActive) {
-        nativeLib.notifyDuplexEvent('tts_started', '');
-      }
-    } else {
-      this.ttsPendingCount = Math.max(0, this.ttsPendingCount - 1);
+    if (first && this.fullDuplexActive) {
+      nativeLib.notifyDuplexEvent('tts_started', '');
+    }
+    return true;
+  }
+
+  private beginReplySpeech(): StreamingReplySpeech | undefined {
+    if (!this.fullDuplexActive) return undefined;
+    if (this.activeReplySpeech || this.ttsPendingCount > 0) this.stopSpeechPlayback();
+    ++this.speechPlaybackEpoch;
+    const speech: StreamingReplySpeech = new StreamingReplySpeech();
+    this.activeReplySpeech = speech;
+    return speech;
+  }
+
+  private appendReplySpeech(speech: StreamingReplySpeech | undefined, delta: string): void {
+    if (speech && this.activeReplySpeech === speech) {
+      speech.append(delta, (text: string): boolean => this.startTts(text, true));
+    }
+  }
+
+  private finishReplySpeech(speech: StreamingReplySpeech | undefined, fullText: string): void {
+    if (!speech || this.activeReplySpeech !== speech) return;
+    speech.finish(fullText, (text: string): boolean => this.startTts(text, true));
+    this.activeReplySpeech = undefined;
+    console.info('OHOS_REPLY_SPEECH: LLM complete epoch=' + this.speechPlaybackEpoch + ' chars=' + fullText.length);
+    nativeLib.notifyDuplexEvent('llm_complete', speech.hasAudio ? 'speech' : '');
+    if (speech.hasAudio) {
+      this.speechWorkers.sendTtsCommand('finishTtsStream', this.speechPlaybackEpoch);
     }
   }
 
   // ---------- UI 交互 ----------
   private stopSpeechPlayback(): void {
     ++this.speechPlaybackEpoch;
-    this.speechWorkers.sendTtsCommand('stopTts');
+    this.activeReplySpeech = undefined;
+    this.ttsPendingCount = 0;
+    this.speechWorkers.sendTtsCommand('stopTts', this.speechPlaybackEpoch);
   }
 
   private stopAsrInternal(): void {
@@ -1262,7 +1302,6 @@ struct Index {
       this.newConversation();
     } else if (result.effect === 'clear_conversation') {
       this.clearConversation();
-      this.llmContext.clear();
       this.llmInterruptedContext = '';
       this.lastFinalText = '';
     } else if (result.effect === 'route_local') {
@@ -1513,7 +1552,7 @@ struct Index {
       this.chatList = [];
       this.conversationController.startNewConversation();
       this.activeHistoryId = '';
-      this.llmContext.clear();
+      this.clearLocalLlmContext();
       this.llmInterruptedContext = '';
       this.lastFinalText = '';
       this.inputText = '';
@@ -1533,7 +1572,14 @@ struct Index {
     }
   }
 
+  private clearLocalLlmContext(): void {
+    this.llmContext.clear();
+    nativeLib.invalidateLocalLlmPrefix();
+  }
+
   private clearConversation(): void {
+    if (this.activeReplySpeech || this.ttsPendingCount > 0) this.stopSpeechPlayback();
+    this.clearLocalLlmContext();
     this.chatList = [];
     this.inputText = '';
     this.scrollToBottom();
@@ -1568,6 +1614,8 @@ struct Index {
     this.logInfo = 'AI 思考中…';
     // 记录当前对话 ID，用于回调时校验是否还是同一个对话
     const reqConvId: string = this.conversationController.currentConversationId;
+    const speech: StreamingReplySpeech | undefined = this.beginReplySpeech();
+    if (speech) nativeLib.notifyDuplexEvent('llm_start', '');
     const llmStartTime: number = Date.now();
     // 插入空的 assistant 消息占位，后续 onToken 逐步填充内容
     const aiMsg: ChatItem = { msg: '', from: 'assistant' };
@@ -1578,6 +1626,7 @@ struct Index {
     this.callLlmStreaming(text,
       (token: string): void => {
         if (!this.conversationController.isCurrent(reqConvId)) return;
+        this.appendReplySpeech(speech, token);
         const idx: number = aiMessageIndex;
         if (idx >= 0 && this.chatList[idx].from === 'assistant') {
           const updated: ChatItem = {
@@ -1623,14 +1672,7 @@ struct Index {
         this.scrollToBottom();
         this.saveCurrentConversation();
         console.info('OHOS_ai_ONCOMPLETE: textLen=' + (fullText ? fullText.length : 0) + ' duplex=' + this.fullDuplexActive);
-        if (this.fullDuplexActive) {
-          // 整段文本一次性送 TTS，不分句拆分。
-          // sherpa-onnx TTS 引擎内部会处理句子边界，流式回调自然衔接无间隙
-          if (fullText) {
-            this.startTts(fullText);
-          }
-          nativeLib.notifyDuplexEvent('llm_complete', fullText || '');
-        }
+        this.finishReplySpeech(speech, fullText);
       },
       (source: string): void => {
         if (!this.conversationController.isCurrent(reqConvId)) return;
@@ -1654,8 +1696,8 @@ struct Index {
     this.conversationController.ensureCurrentConversationId();
     const reqConvId: string = this.conversationController.currentConversationId;
     const voiceRequestId: number = this.asrRequestId;
+    const speech: StreamingReplySpeech | undefined = this.beginReplySpeech();
     const llmStartTime: number = Date.now();
-    // TTS 在完整回复生成后才开始，上一条 assistant 回复已在上下文控制器中。
     // 打断后继续使用原始 ASR 文本，不能再次把旧回复伪装成 user 内容。
     const promptText: string = text;
     this.llmInterruptedContext = '';
@@ -1673,7 +1715,9 @@ struct Index {
 
     this.callLlmStreaming(promptText,
       (token: string): void => {
-        if (!this.conversationController.isCurrent(reqConvId)) return;
+        if (!this.conversationController.isCurrent(reqConvId) || this.asrRequestId !== voiceRequestId ||
+          this.activeReplySpeech !== speech) return;
+        this.appendReplySpeech(speech, token);
         const idx: number = aiMessageIndex;
         if (idx >= 0 && this.chatList[idx].from === 'assistant') {
           const updated: ChatItem = {
@@ -1688,7 +1732,8 @@ struct Index {
       },
       (fullText: string): void => {
         MetricsCollector.recordLlmLatency(Date.now() - llmStartTime);
-        if (!this.conversationController.isCurrent(reqConvId)) return;
+        if (!this.conversationController.isCurrent(reqConvId) || this.asrRequestId !== voiceRequestId ||
+          this.activeReplySpeech !== speech) return;
         if (!fullText) {
           const idx: number = aiMessageIndex;
           if (idx >= 0 && this.chatList[idx].from === 'assistant' && !this.chatList[idx].msg) {
@@ -1710,11 +1755,7 @@ struct Index {
         this.logInfo = '';
         this.scrollToBottom();
         this.saveCurrentConversation();
-        // 整段文本一次性送 TTS，不分句（避免句间停顿）
-        if (this.fullDuplexActive && this.asrRequestId === voiceRequestId) {
-          if (fullText) this.startTts(fullText);
-          nativeLib.notifyDuplexEvent('llm_complete', fullText || '');
-        }
+        this.finishReplySpeech(speech, fullText);
       },
       (source: string): void => {
         if (!this.conversationController.isCurrent(reqConvId)) return;
@@ -1750,6 +1791,7 @@ struct Index {
   }
 
   private restoreConversation(sessionId: string): void {
+    if (this.activeReplySpeech || this.ttsPendingCount > 0) this.stopSpeechPlayback();
     console.info('OHOS_Native_ai_engine: restore id=' + sessionId);
     this.activeHistoryId = sessionId;
     if (this.scrollTimer >= 0) {
@@ -1758,7 +1800,7 @@ struct Index {
     }
     // 不在异步解密期间继续展示上一个会话，避免用户误以为已切换成功。
     this.chatList = [];
-    this.llmContext.clear();
+    this.clearLocalLlmContext();
     this.inputText = '';
     this.lastFinalText = '';
     this.logInfo = '正在加载历史对话…';
@@ -1799,7 +1841,7 @@ struct Index {
         this.activeHistoryId = '';
         this.chatList = [];
         this.inputText = '';
-        this.llmContext.clear();
+        this.clearLocalLlmContext();
         this.lastFinalText = '';
         this.logInfo = '对话已删除';
       }
@@ -1812,7 +1854,7 @@ struct Index {
     this.conversationController.clear().then((): void => {
       this.historyList = [];
       this.chatList = [];
-      this.llmContext.clear();
+      this.clearLocalLlmContext();
       this.saveCurrentConversation();
     }).catch((e: Error): void => {
       console.error('OHOS_HISTORY: clear failed=' + String(e));
@@ -1857,11 +1899,12 @@ struct Index {
   }
 
   private newConversation(): void {
+    if (this.activeReplySpeech || this.ttsPendingCount > 0) this.stopSpeechPlayback();
     this.saveCurrentConversation();
     this.conversationController.startNewConversation();
     this.chatList = [];
     this.inputText = '';
-    this.llmContext.clear();
+    this.clearLocalLlmContext();
     this.activeHistoryId = '';
     this.lastFinalText = '';
     this.logInfo = '新对话已创建';
@@ -3106,7 +3149,7 @@ struct Index {
             .margin({ right: 10 })
             .backgroundColor('#EAF7F4')
             .fontColor('#25443D')
-            .onClick((): void => { nativeLib.finishAsrUtterance(); })
+            .onClick((): void => { this.speechWorkers.finishAsrUtterance(); })
         }
 
         Button() {
@@ -3150,16 +3193,16 @@ struct Index {
   @Builder
   BottomInput(): void {
     Column() {
-      if (this.asrCtcAvailable) {
+      if (this.asrParaformerAvailable) {
         Row({ space: 8 }) {
-          Button(this.asrUseSmallCtc ? 'ASR 对照 · 小模型' : 'ASR 对照 · 原模型')
+          Button(this.asrUseParaformer ? 'ASR 对照 · Paraformer' : 'ASR 对照 · 原模型')
             .fontSize(12)
             .height(30)
             .backgroundColor('#EAF7F4')
             .fontColor('#25443D')
             .enabled(!this.asrStarting && !this.asrStopping && !this.isRecording)
             .onClick((): void => {
-              this.asrUseSmallCtc = !this.asrUseSmallCtc;
+              this.asrUseParaformer = !this.asrUseParaformer;
               this.asrReadyMs = 0;
             })
           if (this.asrReadyMs > 0) {

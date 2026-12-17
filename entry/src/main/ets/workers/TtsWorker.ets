@@ -22,6 +22,12 @@ let ttsCompletedCount: number = 0; // 已完成的 TTS 句数
 let ttsGenerationId: number = 0;   // stopTts 时 +1，旧轮次回调自动丢弃
 let activeGenerationResolve: Function | null = null;
 let cleanupPromise: Promise<void> | null = null;
+let playbackEpoch: number = -1;
+let streamOpen: boolean = false;
+let rendering: boolean = false;
+let rendererFailed: boolean = false;
+let firstWrite: boolean = true;
+let lastWriteAt: number = 0;
 
 // 生成队列：保证多句串行生成（一条 async 协程逐个 await）
 interface TtsTask {
@@ -34,7 +40,6 @@ let generationQueueRunning: boolean = false;
 
 // 自适应缓冲参数
 const MIN_START_MS: number = 200;    // 起播最小缓冲 (ms)
-const MAX_BUF_MS: number = 5000;     // 最大缓冲 (ms)，超了丢弃旧包
 const TTS_PCM_GAIN: number = 2.0;     // 对整轮 PCM 使用统一的 2 倍增益
 
 // 写队列：保证串行写入，防电流音
@@ -45,7 +50,9 @@ interface PcmQueueItem {
 const writeQueue: PcmQueueItem[] = [];
 let writeQueueRunning: boolean = false;
 let writeQueueBytes: number = 0;
-const GENERATION_HIGH_WATER_MS: number = 2500;
+// Warm VITS can take several seconds to return the first PCM for a clause.
+// Keep enough audio ahead for that work, but still bound the queue.
+const GENERATION_HIGH_WATER_MS: number = 5500;
 
 // Offline VITS only calls back after a whole natural sentence is inferred.  A
 // small phrase pipeline therefore lets the first phrase start immediately,
@@ -101,7 +108,7 @@ function splitForSpeechPipeline(text: string): string[] {
 
 function getWriteQueueMs(): number {
   if (ttsSampleRate <= 0) return 0;
-  return writeQueueBytes * 1000 / (ttsSampleRate * 2);
+  return (writeQueueBytes + totalChunkBytes) * 1000 / (ttsSampleRate * 2);
 }
 
 async function waitForPlaybackCapacity(generation: number): Promise<void> {
@@ -116,12 +123,14 @@ async function waitForPlaybackCapacity(generation: number): Promise<void> {
 
 async function processWriteQueue(): Promise<void> {
   if (writeQueueRunning) return;
+  const generation: number = ttsGenerationId;
   writeQueueRunning = true;
   while (writeQueue.length > 0 && !isStopping) {
     const item: PcmQueueItem = writeQueue.shift()!;
-    await doWriteInternal(item.data);
+    const written: number = await doWriteInternal(item.data, generation);
+    if (generation !== ttsGenerationId) return;
     nativeLib.ackTtsChunk(item.data.byteLength / 2, item.nativeGeneration);
-    writeQueueBytes = Math.max(0, writeQueueBytes - item.data.byteLength);
+    writeQueueBytes = Math.max(0, writeQueueBytes - (item.data.byteLength - written));
     nativeLib.recordMetric(17, getWriteQueueMs());
     writeCount--;
   }
@@ -134,10 +143,11 @@ async function processWriteQueue(): Promise<void> {
   if (pendingDone) checkAllDone();
 }
 
-async function doWriteInternal(data: ArrayBuffer): Promise<void> {
-  if (!audioRenderer) { console.error('OHOS_ai_TTS: no audioRenderer, drop ' + data.byteLength + ' bytes'); return; }
+async function doWriteInternal(data: ArrayBuffer, generation: number): Promise<number> {
+  const renderer: audio.AudioRenderer | null = audioRenderer;
+  if (!renderer || ttsBufferSize <= 0) return 0;
   let offset: number = 0;
-  while (offset < data.byteLength && !isStopping) {
+  while (offset < data.byteLength && !isStopping && generation === ttsGenerationId) {
     const remaining: number = data.byteLength - offset;
     const chunkSize: number = remaining < ttsBufferSize ? remaining : ttsBufferSize;
     const chunk: ArrayBuffer = data.slice(offset, offset + chunkSize);
@@ -147,12 +157,28 @@ async function doWriteInternal(data: ArrayBuffer): Promise<void> {
         const amplified: number = Math.round(pcm[i] * TTS_PCM_GAIN);
         pcm[i] = Math.max(-32768, Math.min(32767, amplified));
       }
-      await audioRenderer.write(chunk);
+      const written: number = await renderer.write(chunk);
+      if (generation !== ttsGenerationId) return offset;
+      if (written <= 0 || written > chunkSize || written % 2 !== 0) break;
+      // An in-flight PCM chunk can span several seconds. Account for each
+      // accepted write so synthesis can resume before its final bytes.
+      writeQueueBytes = Math.max(0, writeQueueBytes - written);
+      const now: number = Date.now();
+      if (firstWrite) {
+        firstWrite = false;
+        console.info('OHOS_REPLY_SPEECH: first PCM written epoch=' + playbackEpoch);
+      } else if (now - lastWriteAt >= 250) {
+        console.info('OHOS_REPLY_SPEECH: renderer write gap epoch=' + playbackEpoch +
+          ' ms=' + (now - lastWriteAt));
+      }
+      lastWriteAt = now;
+      offset += written;
     } catch (_e) {
       console.error('OHOS_ai_TTS_WRITE_ERR: ' + String(_e));
+      break;
     }
-    offset += chunkSize;
   }
+  return offset;
 }
 
 function doWrite(data: ArrayBuffer, nativeGeneration: number): void {
@@ -181,13 +207,10 @@ function getAudioSamplingRate(rate: number): audio.AudioSamplingRate {
 function getMinStartBytes(): number {
   return Math.max(1764, Math.round(ttsSampleRate * 2 * MIN_START_MS / 1000)); // 200ms PCM16
 }
-function getMaxBufBytes(): number {
-  return Math.round(ttsSampleRate * 2 * MAX_BUF_MS / 1000); // 5s PCM16
-}
 // 检查是否满足起播条件：缓冲够阈值 OR done 已到
 function tryFlush(): void {
   if (!rendererReady || !pendingBuffer || pendingBuffer.length === 0) return;
-  if (totalChunkBytes < getMinStartBytes() && !pendingDone) return;
+  if (totalChunkBytes < getMinStartBytes() && !pendingDone && ttsCompletedCount === 0) return;
   // 满足条件，flush pendingBuffer
   const buf = pendingBuffer;
   pendingBuffer = null;
@@ -224,8 +247,13 @@ function tryFlush(): void {
 
 // 检查所有 TTS 是否全部完成
 function checkAllDone(): void {
-  if (ttsPendingCount > 0 && ttsCompletedCount >= ttsPendingCount && generationQueue.length === 0) {
+  if (!streamOpen && ttsPendingCount > 0 && ttsCompletedCount >= ttsPendingCount && generationQueue.length === 0) {
     pendingDone = true;
+    if (rendering) return;
+    if (pendingBuffer && pendingBuffer.length > 0) {
+      tryFlush();
+      if (pendingBuffer) return;
+    }
     // 等待写队列清空（确保所有音频已提交给 AudioRenderer）
     if (writeCount > 0 || writeQueueRunning) return;
     if (!completionDrainRunning) finishNaturalPlayback();
@@ -240,9 +268,9 @@ async function finishNaturalPlayback(): Promise<void> {
   } catch (err) {
     console.warn('OHOS_ai_TTS: renderer drain failed: ' + String(err));
   }
-  completionDrainRunning = false;
   if (generationSnapshot !== ttsGenerationId || isStopping) return;
-  if (writeCount > 0 || writeQueueRunning || generationQueue.length > 0 ||
+  completionDrainRunning = false;
+  if (streamOpen || writeCount > 0 || writeQueueRunning || generationQueue.length > 0 ||
       ttsCompletedCount < ttsPendingCount) {
     checkAllDone();
     return;
@@ -252,13 +280,14 @@ async function finishNaturalPlayback(): Promise<void> {
   isPlaying = false;
   ttsPendingCount = 0;
   ttsCompletedCount = 0;
-  workerPort.postMessage({ msgType: 'stopped', reason: 'completed' });
+  workerPort.postMessage({ msgType: 'stopped', reason: 'completed', epoch: playbackEpoch });
 }
 
 const workerPort: ThreadWorkerGlobalScope = worker.workerPort;
 
 workerPort.onmessage = async (e: MessageEvents) => {
   const msgType: string = e.data['msgType'] as string;
+  const epoch: number = e.data['epoch'] as number;
 
   if (msgType === 'startTts') {
     const generation: number = ttsGenerationId;
@@ -269,11 +298,11 @@ workerPort.onmessage = async (e: MessageEvents) => {
     const speed: number = e.data['speed'] as number;
     console.info('OHOS_ai_TTS: startTts textLen=' + text.length + ' pending=' + ttsPendingCount);
 
-    const tasks: string[] = splitForSpeechPipeline(text);
-    if (tasks.length === 0) {
-      workerPort.postMessage({ msgType: 'stopped', reason: 'completed' });
-      return;
-    }
+    const streaming: boolean = e.data['streaming'] as boolean;
+    const tasks: string[] = streaming ? [text] : splitForSpeechPipeline(text);
+    if (tasks.length === 0) return;
+    playbackEpoch = epoch;
+    streamOpen = streamOpen || streaming;
     ttsPendingCount += tasks.length;
     isStopping = false;
     for (let index: number = 0; index < tasks.length; index++) {
@@ -282,6 +311,15 @@ workerPort.onmessage = async (e: MessageEvents) => {
     console.info('OHOS_ai_TTS: pipeline segments=' + tasks.length + ' pending=' + ttsPendingCount);
     // 启动/继续队列处理（如果已在运行，push 后 while 循环会取到新任务）
     processGenerationQueue();
+    return;
+  }
+
+  if (msgType === 'finishTtsStream') {
+    const generation: number = ttsGenerationId;
+    if (cleanupPromise) await cleanupPromise;
+    if (generation !== ttsGenerationId || epoch !== playbackEpoch) return;
+    streamOpen = false;
+    checkAllDone();
     return;
   }
 
@@ -297,14 +335,13 @@ workerPort.onmessage = async (e: MessageEvents) => {
     // 清空生成队列
     generationQueue.length = 0;
     generationQueueRunning = false;
-    const currentCleanup: Promise<void> = doCleanup();
+    streamOpen = false;
+    const currentCleanup: Promise<void> = cleanupPromise ?? doCleanup();
     cleanupPromise = currentCleanup;
     await currentCleanup;
     if (cleanupPromise === currentCleanup) cleanupPromise = null;
-    completionDrainRunning = false;
-    ttsPendingCount = 0;
-    ttsCompletedCount = 0;
-    workerPort.postMessage({ msgType: 'stopped', reason: 'interrupted' });
+    workerPort.postMessage({ msgType: 'stopped', reason: 'interrupted', epoch });
+    return;
   }
   if (msgType === 'releaseTtsRenderer') {
     // The renderer owns buffers outside the native model. Releasing it only
@@ -340,9 +377,12 @@ async function processGenerationQueue(): Promise<void> {
 
   while (generationQueue.length > 0 && !isStopping && loopGeneration === ttsGenerationId) {
     // 当生成速度明显快于播放速度时，在句子边界等待，避免 PCM 队列无限增长。
+    const capacityWaitStart: number = Date.now();
     await waitForPlaybackCapacity(loopGeneration);
     if (isStopping || loopGeneration !== ttsGenerationId) break;
     const task: TtsTask = generationQueue.shift()!;
+    console.info('OHOS_REPLY_SPEECH: synthesize epoch=' + playbackEpoch +
+      ' waitMs=' + (Date.now() - capacityWaitStart) + ' queuedPcmMs=' + Math.round(getWriteQueueMs()));
     await generateOneSentence(task.text, task.modelDir, task.speed);
   }
 
@@ -353,6 +393,7 @@ async function processGenerationQueue(): Promise<void> {
 }
 
 async function generateOneSentence(text: string, modelDir: string, speed: number): Promise<void> {
+  const genSnapshot: number = ttsGenerationId;
   // 初始化（首句才执行）
   if (ttsCompletedCount === 0) {
     isPlaying = true;
@@ -362,16 +403,20 @@ async function generateOneSentence(text: string, modelDir: string, speed: number
     writeQueueRunning = false;
     if (audioRenderer) {
       try { await audioRenderer.stop(); } catch (_e) {}
+      if (genSnapshot !== ttsGenerationId) return;
       try { await audioRenderer.start(); } catch (_e) {}
     }
+    if (genSnapshot !== ttsGenerationId) return;
     rendererReady = false;
     pendingBuffer = [];
     ttsSampleRate = 0;
     isFirstPlay = true;
+    firstWrite = true;
+    lastWriteAt = 0;
+    rendererFailed = false;
   }
 
   // 保存 generation 快照，回调中丢弃旧轮次
-  const genSnapshot: number = ttsGenerationId;
 
   return new Promise<void>((resolve: Function) => {
     activeGenerationResolve = resolve;
@@ -381,27 +426,28 @@ async function generateOneSentence(text: string, modelDir: string, speed: number
       nativeLib.startStreamingTtsWithSpeed(text, modelDir, speed,
         (data: ArrayBuffer, progress: number, sr: number, nativeGeneration: number): void => {
           if (genSnapshot !== ttsGenerationId) return;  // 旧轮次，丢弃
-          const chunkTime: number = Date.now();
           if (progress >= 2.0) {
             console.info('OHOS_ai_TTS: sentence done ' + (ttsCompletedCount + 1) + '/' + ttsPendingCount);
             ttsCompletedCount++;
+            tryFlush();
             checkAllDone();
             activeGenerationResolve = null;
             resolve();
             return;
           }
           if (!data || data.byteLength === 0) return;
+          if (rendererFailed) {
+            nativeLib.ackTtsChunk(data.byteLength / 2, nativeGeneration);
+            return;
+          }
           pendingNativeGeneration = nativeGeneration;
           if (ttsSampleRate === 0) {
             ttsSampleRate = sr;
-            doCreateRenderer(sr);
+            rendering = true;
+            doCreateRenderer(sr, genSnapshot);
           }
-          if (!rendererReady) {
+          if (!rendererReady || pendingBuffer) {
             if (!pendingBuffer) pendingBuffer = [];
-            if (totalChunkBytes > getMaxBufBytes()) {
-              const old: ArrayBuffer | undefined = pendingBuffer.shift();
-              if (old) totalChunkBytes -= old.byteLength;
-            }
             pendingBuffer.push(data);
             totalChunkBytes += data.byteLength;
             tryFlush();
@@ -428,9 +474,12 @@ async function doCleanup(): Promise<void> {
   rendererReady = false; pendingBuffer = null; pendingDone = false;
   writeCount = 0; writeQueue.length = 0; writeQueueRunning = false; writeQueueBytes = 0;
   ttsSampleRate = 0; totalChunkBytes = 0; pendingNativeGeneration = 0;
+  completionDrainRunning = false; rendering = false;
+  ttsPendingCount = 0; ttsCompletedCount = 0;
 }
 
-async function doCreateRenderer(sampleRate: number): Promise<void> {
+async function doCreateRenderer(sampleRate: number, generation: number): Promise<void> {
+  let renderer: audio.AudioRenderer | null = null;
   try {
     // VOICE_COMMUNICATION can default to the earpiece/call route on phones.
     // Keep the communication stream for platform AEC, but explicitly route
@@ -460,16 +509,36 @@ async function doCreateRenderer(sampleRate: number): Promise<void> {
         rendererFlags: 0
       }
     };
-    audioRenderer = await audio.createAudioRenderer(opts);
-    await audioRenderer.setVolume(1.0);
-    await audioRenderer.start();
-    ttsBufferSize = await audioRenderer.getBufferSize();
+    renderer = audioRenderer ?? await audio.createAudioRenderer(opts);
+    await renderer.setVolume(1.0);
+    if (renderer !== audioRenderer) await renderer.start();
+    const bufferSize: number = await renderer.getBufferSize();
+    if (generation !== ttsGenerationId) {
+      if (renderer !== audioRenderer) await renderer.release();
+      return;
+    }
+    audioRenderer = renderer;
+    ttsBufferSize = bufferSize;
     rendererReady = true;
+    rendering = false;
     console.info('OHOS_ai_TTS_RENDERER: ready, sr=' + sampleRate + ' bufSize=' + ttsBufferSize);
 
     // 尝试 flush 缓冲（由 tryFlush 判断是否达到起播阈值）
     tryFlush();
+    checkAllDone();
   } catch (e) {
     console.error('OHOS_ai_TTS_RENDERER_FAIL: ' + String(e));
+    if (renderer && renderer !== audioRenderer) {
+      try { await renderer.release(); } catch (_) {}
+    }
+    if (generation !== ttsGenerationId) return;
+    rendering = false;
+    rendererFailed = true;
+    if (pendingBuffer) {
+      nativeLib.ackTtsChunk(totalChunkBytes / 2, pendingNativeGeneration);
+      pendingBuffer = null;
+      totalChunkBytes = 0;
+    }
+    checkAllDone();
   }
 }

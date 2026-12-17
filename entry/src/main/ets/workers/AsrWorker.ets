@@ -8,9 +8,14 @@ let audioCapturer: audio.AudioCapturer | null = null;
 let offlineMode: boolean = false;
 let captureGeneration: number = 0;
 let captureStartup: Promise<void> | undefined;
+let engineStartup: Promise<void> | undefined;
 let captureStop: Promise<void> | undefined;
-let nativeStarted: boolean = false;
-let warmedSmallCtc: boolean | undefined;
+let engineReady: boolean = false;
+let finishPending: boolean = false;
+const pendingPcm: ArrayBuffer[] = [];
+let pendingBytes: number = 0;
+// Leave room for the slower original recognizer and stay below the Native ring capacity.
+const MAX_STARTUP_PCM_BYTES: number = 16000 * 2 * 15;
 
 const workerPort: ThreadWorkerGlobalScope = worker.workerPort;
 
@@ -25,11 +30,19 @@ async function runCaptureLoop(capturer: audio.AudioCapturer,
       const buffer: ArrayBuffer = await capturer.read(bufferSize, true);
       if (generation !== captureGeneration) break;
       if (buffer && buffer.byteLength > 0) {
-        nativeLib.feedAudio(buffer);
-        // Keep the first PCM block, then acknowledge that capture really delivers data.
+        if (engineReady) {
+          nativeLib.feedAudio(buffer);
+        } else {
+          if (pendingBytes + buffer.byteLength > MAX_STARTUP_PCM_BYTES) {
+            throw new Error('语音引擎启动超时，请重试');
+          }
+          pendingPcm.push(buffer);
+          pendingBytes += buffer.byteLength;
+        }
+        // The microphone is ready as soon as a real PCM block is retained.
         if (firstFrame) {
           firstFrame = false;
-          console.info('OHOS_VOICE_READY: first PCM submitted');
+          console.info('OHOS_VOICE_READY: first PCM captured buffered=' + !engineReady);
           workerPort.postMessage({ msgType: 'asr-ready' });
         }
       }
@@ -45,40 +58,13 @@ async function runCaptureLoop(capturer: audio.AudioCapturer,
 
 let lastPerfReportTime: number = 0;
 
-async function startCapture(e: MessageEvents, generation: number): Promise<void> {
+async function startEngine(e: MessageEvents, generation: number): Promise<void> {
   const asrModelDir: string = e.data['asrModelDir'] as string;
   const vadModelPath: string = e.data['vadModelPath'] as string;
-  const kwsModelPath: string = (e.data['kwsModelPath'] as string) || '';
-  const useSmallCtc: boolean = e.data['useSmallCtc'] === true;
-  // 离线模式参数
-  offlineMode = e.data['offlineMode'] === true;
-  console.info('OHOS_Native_ai_engine: AsrWorker startAssistant, asrModelDir=' + asrModelDir +
-    ', vadModelPath=' + vadModelPath + ', kwsModelPath=' + kwsModelPath +
-    ', offlineMode=' + offlineMode);
-  if (warmedSmallCtc !== useSmallCtc) {
-    nativeLib.startAssistant(asrModelDir, vadModelPath, '__prewarm__', (): void => {}, useSmallCtc);
-    warmedSmallCtc = useSmallCtc;
-  }
-  // 1. 初始化 native Assistant 引擎
-  console.info('OHOS_Native_ai_engine: AsrWorker calling native startAssistant...');
-  nativeLib.startAssistant(asrModelDir, vadModelPath, kwsModelPath,
-    // ASR结果回调
-    (text: string, isFinal: boolean): void => {
-      if (generation !== captureGeneration) return;
-      console.info('OHOS_Native_ai_engine: AsrWorker ASR result: "' + text + '", isFinal=' + isFinal);
-      try {
-        workerPort.postMessage({
-          msgType: 'asr-result',
-          text: text,
-          isFinal: isFinal,
-          offlineMode: offlineMode
-        });
-      } catch (postErr) {
-        console.error('OHOS_Native_ai_engine: AsrWorker postMessage failed: ' + String(postErr));
-      }
-    }, useSmallCtc);
-  nativeStarted = true;
-  console.info('OHOS_Native_ai_engine: AsrWorker native Assistant engine initialized');
+  const useParaformer: boolean = e.data['useParaformer'] === true;
+  const started = Date.now();
+  await nativeLib.startAssistantAsync(asrModelDir, vadModelPath, useParaformer);
+  if (generation !== captureGeneration) return;
 
   // 1b. 单独注册性能监控回调
   console.info('OHOS_Native_ai_engine: AsrWorker registering perf callback...');
@@ -115,9 +101,22 @@ async function startCapture(e: MessageEvents, generation: number): Promise<void>
         console.error('OHOS_Native_ai_engine: AsrWorker perf report failed: ' + String(perfErr));
       }
     });
-  console.info('OHOS_Native_ai_engine: AsrWorker perf callback registered');
+  // No await while draining. New microphone reads cannot overtake cached audio.
+  const bufferedMs = pendingBytes / 32;
+  for (let i = 0; i < pendingPcm.length; i++) nativeLib.feedAudio(pendingPcm[i]);
+  pendingPcm.length = 0;
+  pendingBytes = 0;
+  engineReady = true;
+  if (finishPending) {
+    finishPending = false;
+    nativeLib.finishAsrUtterance();
+  }
+  console.info('OHOS_VOICE_READY: engine ready after ' + (Date.now() - started) +
+    'ms buffered_pcm_ms=' + bufferedMs);
+  workerPort.postMessage({ msgType: 'asr-engine-ready' });
+}
 
-  // 2. 创建 AudioCapturer（麦克风采集 16kHz 单声道 int16）
+async function startCapture(generation: number): Promise<void> {
   const audioStreamInfo: audio.AudioStreamInfo = {
     samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_16000,
     channels: audio.AudioChannel.CHANNEL_1,
@@ -154,8 +153,10 @@ async function cleanupCapture(error: string): Promise<void> {
     try { await capturer.stop(); } catch (_) {}
     try { await capturer.release(); } catch (_) {}
   }
-  if (nativeStarted) {
-    nativeStarted = false;
+  // Close the microphone promptly. Native cleanup runs after initialization settles.
+  if (engineStartup) {
+    try { await engineStartup; } catch (_) {}
+    engineStartup = undefined;
     nativeLib.stopAssistant();
   }
   workerPort.postMessage({ msgType: 'asr-stopped', error });
@@ -164,6 +165,10 @@ async function cleanupCapture(error: string): Promise<void> {
 async function stopCapture(error: string = ''): Promise<void> {
   if (captureStop) return captureStop;
   ++captureGeneration;
+  pendingPcm.length = 0;
+  pendingBytes = 0;
+  engineReady = false;
+  finishPending = false;
   captureStop = cleanupCapture(error);
   try { await captureStop; } finally { captureStop = undefined; }
 }
@@ -172,9 +177,17 @@ workerPort.onmessage = async (e: MessageEvents): Promise<void> => {
   const msgType: string = e.data['msgType'] as string;
   if (msgType === 'stopAsr') {
     await stopCapture();
+  } else if (msgType === 'finishAsrUtterance' && !captureStop) {
+    if (engineReady) nativeLib.finishAsrUtterance();
+    else if (engineStartup) finishPending = true;
   } else if (msgType === 'startAsr' && !captureStartup && !captureStop && !audioCapturer) {
     const generation: number = ++captureGeneration;
-    captureStartup = startCapture(e, generation);
+    offlineMode = e.data['offlineMode'] === true;
+    captureStartup = startCapture(generation);
+    engineStartup = startEngine(e, generation);
+    engineStartup.catch((error: Error): void => {
+      if (generation === captureGeneration) void stopCapture(String(error));
+    });
     try {
       await captureStartup;
     } catch (error) {

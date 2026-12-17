@@ -18,13 +18,16 @@
 #include <condition_variable>
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
 #include <exception>
+#include <stdexcept>
 #include <unistd.h>
 #include <sys/stat.h>
 #include "third_party/llama.cpp/vendor/nlohmann/json.hpp"
 
 // 引入新版 sherpa-onnx C API
 #include "sherpa-onnx/c-api.h"
+#include "onnxruntime/onnxruntime_c_api.h"
 #include "RingBuffer.h"
 #include <map>
 #include <unordered_map>
@@ -62,7 +65,8 @@ static std::unique_ptr<AcousticEchoCanceller> g_aec;
 static std::unique_ptr<NoiseSuppressor> g_noiseSuppressor;
 
 // LLM 引擎全局实例（声明在 Lambda 之前，确保被 Capture）
-static std::unique_ptr<LlmEngine> g_localLlmEngine;
+static std::unique_ptr<GgufLlmEngine> g_localLlmEngine;
+static std::unique_ptr<GgufLlmEngine> g_mnnDatasetEngine;
 // Protects ownership/lifecycle of the process-wide local LLM instance.
 static std::mutex g_localLlmMutex;
 static MindSporeLiteRunner g_mindSporeLiteRunner;
@@ -177,7 +181,8 @@ struct DuplexActionData {
 };
 
 static const SherpaOnnxOnlineRecognizer* g_asrRecognizer = nullptr;
-static bool g_asrUsesSmallCtc = false;
+using OfflineAsr = std::unique_ptr<const SherpaOnnxOfflineRecognizer, decltype(&SherpaOnnxDestroyOfflineRecognizer)>;
+static OfflineAsr g_paraformerRecognizer(nullptr, SherpaOnnxDestroyOfflineRecognizer);
 static const SherpaOnnxOnlineStream* g_asrStream = nullptr;
 static const SherpaOnnxVoiceActivityDetector* g_vad = nullptr;
 static const SherpaOnnxVoiceActivityDetector* g_bargeInVad = nullptr;
@@ -185,6 +190,8 @@ static std::atomic<bool> g_asrPrewarmed(false);
 static std::atomic<bool> g_vadLoaded(false);
 
 static const SherpaOnnxOfflineTts* g_ttsEngine = nullptr;
+static std::atomic<bool> g_ttsLoaded{false};
+static std::atomic<bool> g_ttsPreloading{false};
 static std::mutex g_ttsMutex;
 static std::string g_ttsModelDir;
 static std::atomic<int32_t> g_ttsNumThreads{4};
@@ -255,6 +262,85 @@ static bool CanFinalizeAsr() {
         (state == AudioState::LISTENING || state == AudioState::ASR_PROCESSING);
 }
 
+static bool HasPreparedParaformerOnnx(const std::string& directory) {
+    struct stat source{}, prepared{};
+    return stat((directory + "/model.int8.onnx").c_str(), &source) == 0 &&
+        stat((directory + "/model.optimized.onnx").c_str(), &prepared) == 0 &&
+        prepared.st_size > 0 && prepared.st_mtime >= source.st_mtime;
+}
+
+static void PrepareParaformerOnnx(const std::string& directory) {
+    if (HasPreparedParaformerOnnx(directory)) return;
+    const auto input = directory + "/model.int8.onnx";
+    const auto output = directory + "/model.optimized.onnx";
+    const auto temporary = directory + "/model.pending.onnx";
+    if (access(input.c_str(), R_OK) != 0) throw std::runtime_error("Missing Paraformer ONNX source");
+    const auto* api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
+    if (!api) throw std::runtime_error("ONNX Runtime API unavailable");
+    OrtEnv* env = nullptr;
+    OrtSessionOptions* options = nullptr;
+    OrtSession* session = nullptr;
+    auto* status = api->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "paraformer-prepare", &env);
+    if (!status) status = api->CreateSessionOptions(&options);
+    if (!status) status = api->SetIntraOpNumThreads(options, 2);
+    if (!status) status = api->SetInterOpNumThreads(options, 2);
+    if (!status) status = api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_EXTENDED);
+    if (!status) status = api->SetOptimizedModelFilePath(options, temporary.c_str());
+    if (!status) status = api->CreateSession(env, input.c_str(), options, &session);
+    const std::string reason = status ? api->GetErrorMessage(status) : "";
+    if (status) api->ReleaseStatus(status);
+    if (session) api->ReleaseSession(session);
+    if (options) api->ReleaseSessionOptions(options);
+    if (env) api->ReleaseEnv(env);
+    if (!reason.empty()) {
+        std::remove(temporary.c_str());
+        throw std::runtime_error("Preparing optimized Paraformer ONNX failed: " + reason);
+    }
+    if (std::rename(temporary.c_str(), output.c_str()) != 0) {
+        std::remove(temporary.c_str());
+        throw std::runtime_error("Saving optimized Paraformer ONNX failed");
+    }
+}
+
+static OfflineAsr CreateParaformerRecognizer(const std::string& directory, bool preoptimized = false) {
+    const std::string model = directory + (preoptimized ? "/model.optimized.onnx" : "/model.int8.onnx");
+    const std::string tokens = directory + "/tokens.txt";
+    if (access(model.c_str(), R_OK) != 0 || access(tokens.c_str(), R_OK) != 0) {
+        throw std::runtime_error("Missing Paraformer model or tokens in " + directory);
+    }
+    SherpaOnnxOfflineRecognizerConfig config{};
+    config.feat_config.sample_rate = 16000;
+    config.feat_config.feature_dim = 80;
+    config.model_config.paraformer.model = model.c_str();
+    config.model_config.tokens = tokens.c_str();
+    const auto optionsFile = directory + "/graph-preoptimized.conf";
+    if (preoptimized) {
+        std::ofstream options(optionsFile, std::ios::trunc);
+        options << "GraphOptimizationLevel=0\n";
+        options.close();
+        if (!options) throw std::runtime_error("Cannot save optimized Paraformer session options");
+    }
+    const auto provider = preoptimized ? "cpu:" + optionsFile : "cpu";
+    config.model_config.provider = provider.c_str();
+    config.model_config.num_threads = 2;
+    config.decoding_method = "greedy_search";
+    OfflineAsr recognizer(SherpaOnnxCreateOfflineRecognizer(&config), SherpaOnnxDestroyOfflineRecognizer);
+    if (!recognizer) throw std::runtime_error("Failed to create Paraformer recognizer");
+    return recognizer;
+}
+
+static std::string DecodeParaformer(const OfflineAsr& recognizer, const float* samples, int32_t count) {
+    const std::unique_ptr<const SherpaOnnxOfflineStream, decltype(&SherpaOnnxDestroyOfflineStream)>
+        stream(SherpaOnnxCreateOfflineStream(recognizer.get()), SherpaOnnxDestroyOfflineStream);
+    if (!stream) throw std::runtime_error("Failed to create Paraformer input stream");
+    SherpaOnnxAcceptWaveformOffline(stream.get(), 16000, samples, count);
+    SherpaOnnxDecodeOfflineStream(recognizer.get(), stream.get());
+    const std::unique_ptr<const SherpaOnnxOfflineRecognizerResult, decltype(&SherpaOnnxDestroyOfflineRecognizerResult)>
+        result(SherpaOnnxGetOfflineStreamResult(stream.get()), SherpaOnnxDestroyOfflineRecognizerResult);
+    if (!result) throw std::runtime_error("Missing Paraformer result");
+    return result->text ? result->text : "";
+}
+
 // Executed only by the ASR decoder thread, after accepting the current PCM batch.
 static void FinalizeAsrStream(std::string& lastText, const char* reason) {
     if (!g_asrRecognizer || !g_asrStream) return;
@@ -283,6 +369,54 @@ static void ResetAsrVad() {
     if (g_vad) SherpaOnnxVoiceActivityDetectorReset(g_vad);
     std::lock_guard<std::mutex> stateLock(g_bargeInMutex);
     g_feedAudioState.vadAccumulator.clear();
+}
+
+static void BackgroundParaformerThread() {
+    std::vector<float> pcm;
+    constexpr size_t kBatchSamples = 1280;
+    pcm.reserve(kBatchSamples);
+    while (g_isAsrRunning.load()) {
+        if (g_asrResetRequested.exchange(false)) {
+            g_asrFinishRequested.store(false);
+            ResetAsrVad();
+            g_audioStateMachine.OnAsrInterim("");
+            MetricsCollector::Record(MetricType::AsrDecoderReset, 1.0);
+        }
+        pcm.clear();
+        const auto count = g_audioRingBuffer.ReadToVector(pcm, kBatchSamples);
+        if (count > 0) {
+            const auto begin = std::chrono::steady_clock::now();
+            SherpaOnnxVoiceActivityDetectorAcceptWaveform(g_vad, pcm.data(), static_cast<int32_t>(count));
+            MetricsCollector::RecordVadLatency(std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - begin).count());
+        }
+        const bool finish = g_audioRingBuffer.Size() == 0 &&
+            g_asrFinishRequested.exchange(false) && CanFinalizeAsr();
+        if (finish) SherpaOnnxVoiceActivityDetectorFlush(g_vad);
+        while (!SherpaOnnxVoiceActivityDetectorEmpty(g_vad)) {
+            const std::unique_ptr<const SherpaOnnxSpeechSegment, decltype(&SherpaOnnxDestroySpeechSegment)>
+                segment(SherpaOnnxVoiceActivityDetectorFront(g_vad), SherpaOnnxDestroySpeechSegment);
+            SherpaOnnxVoiceActivityDetectorPop(g_vad);
+            if (!segment || !segment->samples || segment->n <= 0 || !CanFinalizeAsr() || g_asrResetRequested.load()) {
+                continue;
+            }
+            try {
+                const auto begin = std::chrono::steady_clock::now();
+                const auto text = DecodeParaformer(g_paraformerRecognizer, segment->samples, segment->n);
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+                MetricsCollector::RecordAsrDecodeLatency(ms);
+                MetricsCollector::RecordAsrRtf(ms * 16 / segment->n);
+                if (!ShouldDiscardAsrFinal(text) && CanFinalizeAsr() && !g_asrResetRequested.load()) {
+                    OH_LOG_INFO(LOG_APP, "ohos_ASR Paraformer final bytes=%{public}zu", text.size());
+                    g_audioStateMachine.OnAsrFinal(text);
+                }
+            } catch (const std::exception& error) {
+                OH_LOG_ERROR(LOG_APP, "ohos_ASR Paraformer decode failed: %{public}s", error.what());
+            }
+        }
+        if (finish) ResetAsrVad();
+        if (!count) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
 }
 
 // --- ASR 后台解码线程 ---
@@ -509,7 +643,7 @@ static void BackgroundAsrThread() {
                 SherpaOnnxOnlineStreamReset(g_asrRecognizer, g_asrStream);
             }
         }
-        if (g_asrFinishRequested.exchange(false) && CanFinalizeAsr()) {
+        if (g_audioRingBuffer.Size() == 0 && g_asrFinishRequested.exchange(false) && CanFinalizeAsr()) {
             FinalizeAsrStream(lastText, "manual");
             ResetAsrVad();
             vadQuietSamples = 0;
@@ -586,54 +720,53 @@ static bool HasPreparedCtcOrtModel(const std::string& path) {
     return valid;
 }
 
-// --- NAPI: startAssistant(asrModelDir, vadModelPath, kwsModelPath, callback, useSmallCtc?) ---
-static napi_value StartAssistant(napi_env env, napi_callback_info info) {
-    auto saStart = std::chrono::steady_clock::now();
-    size_t argc = 5;
-    napi_value argv[5];
-    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
-    if (argc < 4) {
-        OH_LOG_ERROR(LOG_APP, "ohos_ASR need 4 args (asrModelDir, vadModelPath, kwsModelPath, callback)");
-        return nullptr;
-    }
+static void EnsureAsrVad(const std::string& path) {
+    if (access(path.c_str(), R_OK) != 0 || (g_vad && g_bargeInVad)) return;
 
-    bool useSmallCtc = false;
-    if (argc >= 5 && napi_get_value_bool(env, argv[4], &useSmallCtc) != napi_ok) {
-        napi_throw_type_error(env, nullptr, "useSmallCtc must be boolean");
-        return nullptr;
+    SherpaOnnxVadModelConfig config{};
+    config.silero_vad.model = path.c_str();
+    config.silero_vad.threshold = 0.3f;
+    config.silero_vad.min_speech_duration = 0.3f;
+    config.silero_vad.min_silence_duration = 0.5f;
+    config.silero_vad.window_size = 512;
+    config.silero_vad.max_speech_duration = 30.0f;
+    config.sample_rate = 16000;
+    config.num_threads = 1;
+    config.provider = "cpu";
+    config.debug = 1;
+    if (!g_vad) g_vad = SherpaOnnxCreateVoiceActivityDetector(&config, 30.0f);
+    if (!g_bargeInVad) {
+        config.silero_vad.threshold = 0.42f;
+        config.silero_vad.min_speech_duration = 0.08f;
+        config.silero_vad.min_silence_duration = 0.15f;
+        g_bargeInVad = SherpaOnnxCreateVoiceActivityDetector(&config, 5.0f);
     }
-    if (g_asrRecognizer && g_asrUsesSmallCtc != useSmallCtc) {
+    g_vadLoaded.store(g_vad != nullptr || g_bargeInVad != nullptr);
+}
+
+// --- NAPI: startAssistant(asrModelDir, vadModelPath, kwsModelPath, callback, useParaformer?) ---
+static std::mutex g_asrLifecycleMutex;
+
+static void StartAsrEngine(const std::string& asrModelDir, const std::string& vadModelPath,
+                           bool useParaformer, bool prewarmMode) {
+    std::lock_guard<std::mutex> lifecycleLock(g_asrLifecycleMutex);
+    const auto saStart = std::chrono::steady_clock::now();
+    if ((g_asrRecognizer && useParaformer) || (g_paraformerRecognizer && !useParaformer)) {
         if (g_isAsrRunning.load() || g_asrThread.joinable()) {
-            napi_throw_error(env, nullptr, "Stop recording before switching ASR models");
-            return nullptr;
+            throw std::runtime_error("Stop recording before switching ASR models");
         }
         ReleaseAsrStreamAndVad();
-        SherpaOnnxDestroyOnlineRecognizer(g_asrRecognizer);
+        if (g_asrRecognizer) SherpaOnnxDestroyOnlineRecognizer(g_asrRecognizer);
         g_asrRecognizer = nullptr;
+        g_paraformerRecognizer.reset();
         g_asrPrewarmed.store(false);
     }
 
-    // 解析参数
-    size_t len;
-    napi_get_value_string_utf8(env, argv[0], nullptr, 0, &len);
-    std::string asrModelDir(len, '\0');
-    napi_get_value_string_utf8(env, argv[0], &asrModelDir[0], len + 1, &len);
-    asrModelDir.resize(len);
-    napi_get_value_string_utf8(env, argv[1], nullptr, 0, &len);
-    std::string vadModelPath(len, '\0');
-    napi_get_value_string_utf8(env, argv[1], &vadModelPath[0], len + 1, &len);
-    vadModelPath.resize(len);
-    napi_get_value_string_utf8(env, argv[2], nullptr, 0, &len);
-    std::string kwsModelPath(len, '\0');
-    napi_get_value_string_utf8(env, argv[2], &kwsModelPath[0], len + 1, &len);
-    kwsModelPath.resize(len);
-
-    bool prewarmMode = (kwsModelPath == "__prewarm__");
     OH_LOG_INFO(LOG_APP, "ohos_ASR StartAssistant: prewarmMode=%{public}d prewarmed=%{public}d",
         prewarmMode, g_asrPrewarmed.load());
 
-    OH_LOG_INFO(LOG_APP, "ohos_ASR asrModelDir=%{public}s, vadModel=%{public}s, kwsModel=%{public}s",
-                asrModelDir.c_str(), vadModelPath.c_str(), kwsModelPath.c_str());
+    OH_LOG_INFO(LOG_APP, "ohos_ASR asrModelDir=%{public}s, vadModel=%{public}s",
+                asrModelDir.c_str(), vadModelPath.c_str());
 
     // --- 初始化 AEC 回声消除 ---
     if (!g_aec) {
@@ -646,206 +779,53 @@ static napi_value StartAssistant(napi_env env, napi_callback_info info) {
     }
 
     // --- 初始化 ASR 引擎 ---
-    std::string encoderPath = asrModelDir + "/encoder-epoch-99-avg-1.int8.onnx";
-    std::string decoderPath = asrModelDir + "/decoder-epoch-99-avg-1.int8.onnx";
-    std::string joinerPath = asrModelDir + "/joiner-epoch-99-avg-1.onnx";
-    const std::string ctcModelPath = asrModelDir + "/small-ctc/model.int8.onnx";
-    const std::string ctcOrtPath = asrModelDir + "/small-ctc/model.optimized.ort";
-    const std::string ctcForceOnnxPath = asrModelDir + "/small-ctc/force-onnx";
-    const std::string tokensPath = asrModelDir + (useSmallCtc ? "/small-ctc/tokens.txt" : "/tokens.txt");
-
-    SherpaOnnxOnlineTransducerModelConfig transducer;
-    memset(&transducer, 0, sizeof(transducer));
-    transducer.encoder = encoderPath.c_str();
-    transducer.decoder = decoderPath.c_str();
-    transducer.joiner = joinerPath.c_str();
-
-    SherpaOnnxOnlineModelConfig modelConfig;
-    memset(&modelConfig, 0, sizeof(modelConfig));
-    if (useSmallCtc) {
-        modelConfig.zipformer2_ctc.model = ctcModelPath.c_str();
-    } else {
-        modelConfig.transducer = transducer;
-    }
-    modelConfig.tokens = tokensPath.c_str();
-    modelConfig.num_threads = 2;
-    modelConfig.debug = 1;
-    modelConfig.provider = "cpu";
-    modelConfig.model_type = "";
-
-    SherpaOnnxFeatureConfig featConfig;
-    memset(&featConfig, 0, sizeof(featConfig));
-    featConfig.sample_rate = 16000;
-    featConfig.feature_dim = 80;
-
-    SherpaOnnxOnlineRecognizerConfig recognizerConfig;
-    memset(&recognizerConfig, 0, sizeof(recognizerConfig));
-    recognizerConfig.feat_config = featConfig;
-    recognizerConfig.model_config = modelConfig;
-    recognizerConfig.decoding_method = useSmallCtc ? "greedy_search" : "modified_beam_search";
-    // 4 路 beam 在移动端显著降低在线解码负担；保留 modified beam search 的稳定性。
-    recognizerConfig.max_active_paths = 4;
-    recognizerConfig.enable_endpoint = 1;
-    recognizerConfig.rule1_min_trailing_silence = 1.5f;
-    recognizerConfig.rule2_min_trailing_silence = 2.5f;
-    recognizerConfig.rule3_min_utterance_length = 20.0f;
-
-    OH_LOG_INFO(LOG_APP, "ohos_ASR creating recognizer: model=%{public}s method=%{public}s, max_paths=%{public}d, threads=%{public}d",
-        useSmallCtc ? "small-ctc" : "transducer", recognizerConfig.decoding_method, recognizerConfig.max_active_paths,
-        recognizerConfig.model_config.num_threads);
-
-    // 如果已预热，跳过模型引擎创建
-    if (!g_asrRecognizer) {
-
-    // 检查所有模型文件是否存在
-    auto checkFile = [](const std::string& path, const char* name) -> bool {
-        FILE* f = fopen(path.c_str(), "rb");
-        if (!f) {
-            OH_LOG_ERROR(LOG_APP, "ohos_ASR MISSING MODEL FILE: %{public}s at %{public}s", name, path.c_str());
-            return false;
+    if (useParaformer && !g_paraformerRecognizer) {
+        const auto directory = asrModelDir + "/paraformer";
+        if (HasPreparedParaformerOnnx(directory)) {
+            try {
+                g_paraformerRecognizer = CreateParaformerRecognizer(directory, true);
+                OH_LOG_INFO(LOG_APP, "ohos_ASR using preoptimized Paraformer ONNX");
+            } catch (const std::exception& error) {
+                OH_LOG_WARN(LOG_APP, "ohos_ASR preoptimized Paraformer rejected: %{public}s", error.what());
+            }
         }
-        fclose(f);
-        OH_LOG_INFO(LOG_APP, "ohos_ASR model file found: %{public}s -> %{public}s", name, path.c_str());
-        return true;
-    };
-    if (useSmallCtc && !checkFile(ctcModelPath, "small-ctc")) {
-        napi_throw_error(env, nullptr, ("Missing CTC model: " + ctcModelPath).c_str());
-        return nullptr;
-    }
-    if (!useSmallCtc && !checkFile(encoderPath, "encoder")) {
-        napi_throw_error(env, nullptr, ("Missing encoder model: " + encoderPath).c_str());
-        return nullptr;
-    }
-    if (!useSmallCtc && !checkFile(decoderPath, "decoder")) {
-        napi_throw_error(env, nullptr, ("Missing decoder model: " + decoderPath).c_str());
-        return nullptr;
-    }
-    if (!useSmallCtc && !checkFile(joinerPath, "joiner")) {
-        napi_throw_error(env, nullptr, ("Missing joiner model: " + joinerPath).c_str());
-        return nullptr;
-    }
-    if (!checkFile(tokensPath, "tokens")) {
-        napi_throw_error(env, nullptr, ("Missing tokens file: " + tokensPath).c_str());
-        return nullptr;
-    }
-
-    if (useSmallCtc && access(ctcForceOnnxPath.c_str(), F_OK) != 0 && HasPreparedCtcOrtModel(ctcOrtPath)) {
-        recognizerConfig.model_config.zipformer2_ctc.model = ctcOrtPath.c_str();
-        OH_LOG_INFO(LOG_APP, "ohos_ASR loading prepared CTC ORT model");
-        try {
-            g_asrRecognizer = SherpaOnnxCreateOnlineRecognizer(&recognizerConfig);
-        } catch (const std::exception& error) {
-            OH_LOG_WARN(LOG_APP, "ohos_ASR prepared CTC model rejected: %{public}s", error.what());
+        if (!g_paraformerRecognizer) g_paraformerRecognizer = CreateParaformerRecognizer(directory);
+        OH_LOG_INFO(LOG_APP, "ohos_ASR Paraformer recognizer created OK");
+    } else if (!useParaformer && !g_asrRecognizer) {
+        const std::string encoder = asrModelDir + "/encoder-epoch-99-avg-1.int8.onnx";
+        const std::string decoder = asrModelDir + "/decoder-epoch-99-avg-1.int8.onnx";
+        const std::string joiner = asrModelDir + "/joiner-epoch-99-avg-1.onnx";
+        const std::string tokens = asrModelDir + "/tokens.txt";
+        for (const auto& path : {encoder, decoder, joiner, tokens}) {
+            if (access(path.c_str(), R_OK) != 0) throw std::runtime_error("Missing ASR asset: " + path);
         }
-        recognizerConfig.model_config.zipformer2_ctc.model = ctcModelPath.c_str();
+        SherpaOnnxOnlineRecognizerConfig config{};
+        config.feat_config.sample_rate = 16000;
+        config.feat_config.feature_dim = 80;
+        config.model_config.transducer.encoder = encoder.c_str();
+        config.model_config.transducer.decoder = decoder.c_str();
+        config.model_config.transducer.joiner = joiner.c_str();
+        config.model_config.tokens = tokens.c_str();
+        config.model_config.num_threads = 2;
+        config.model_config.debug = 1;
+        config.model_config.provider = "cpu";
+        config.decoding_method = "modified_beam_search";
+        config.max_active_paths = 4;
+        config.enable_endpoint = 1;
+        config.rule1_min_trailing_silence = 1.5f;
+        config.rule2_min_trailing_silence = 2.5f;
+        config.rule3_min_utterance_length = 20.0f;
+        g_asrRecognizer = SherpaOnnxCreateOnlineRecognizer(&config);
+        if (!g_asrRecognizer) throw std::runtime_error("Failed to create original ASR recognizer");
+        OH_LOG_INFO(LOG_APP, "ohos_ASR original recognizer created OK");
     }
-    if (!g_asrRecognizer) {
-        g_asrRecognizer = SherpaOnnxCreateOnlineRecognizer(&recognizerConfig);
+    if (!useParaformer && !g_asrStream) {
+        g_asrStream = SherpaOnnxCreateOnlineStream(g_asrRecognizer);
+        if (!g_asrStream) throw std::runtime_error("Failed to create ASR input stream");
     }
-    if (!g_asrRecognizer) {
-        OH_LOG_ERROR(LOG_APP, "ohos_ASR SherpaOnnxCreateOnlineRecognizer FAILED");
-        napi_throw_error(env, nullptr, "SherpaOnnxCreateOnlineRecognizer FAILED - model files may be invalid");
-        return nullptr;
-    }
-    g_asrUsesSmallCtc = useSmallCtc;
-    OH_LOG_INFO(LOG_APP, "ohos_ASR recognizer created OK");
+    EnsureAsrVad(vadModelPath);
+    if (useParaformer && !g_vad) throw std::runtime_error("Paraformer needs a working VAD model");
 
-    // --- KWS 创建移到外部（每次真实启动时创建，不在预热时运行）---
-
-    g_asrStream = const_cast<SherpaOnnxOnlineStream*>(
-        SherpaOnnxCreateOnlineStream(g_asrRecognizer));
-    OH_LOG_INFO(LOG_APP, "ohos_ASR stream created OK");
-
-    // --- 初始化 VAD（可选）---
-    g_vad = nullptr;
-    FILE* fVad = fopen(vadModelPath.c_str(), "rb");
-    if (fVad) {
-        fclose(fVad);
-        OH_LOG_INFO(LOG_APP, "ohos_ASR creating silero VAD...");
-        SherpaOnnxSileroVadModelConfig sileroConfig;
-        memset(&sileroConfig, 0, sizeof(sileroConfig));
-        sileroConfig.model = vadModelPath.c_str();
-        sileroConfig.threshold = 0.3f;
-        sileroConfig.min_speech_duration = 0.3f;
-        sileroConfig.min_silence_duration = 0.5f;
-        sileroConfig.window_size = 512;
-        sileroConfig.max_speech_duration = 30.0f;
-
-        SherpaOnnxVadModelConfig vadConfig;
-        memset(&vadConfig, 0, sizeof(vadConfig));
-        vadConfig.silero_vad = sileroConfig;
-        vadConfig.sample_rate = 16000;
-        vadConfig.num_threads = 1;
-        vadConfig.provider = "cpu";
-        vadConfig.debug = 1;
-
-        g_vad = SherpaOnnxCreateVoiceActivityDetector(&vadConfig, 30.0f);
-        if (g_vad) {
-            OH_LOG_INFO(LOG_APP, "ohos_ASR VAD created OK");
-        } else {
-            OH_LOG_WARN(LOG_APP, "ohos_ASR VAD creation failed, running without VAD");
-        }
-
-        // 独立的低延迟打断 VAD：比 ASR 分段 VAD 更严格、更短，避免环境声触发打断。
-        SherpaOnnxVadModelConfig bargeInVadConfig = vadConfig;
-        bargeInVadConfig.silero_vad.threshold = 0.42f;
-        bargeInVadConfig.silero_vad.min_speech_duration = 0.08f;
-        bargeInVadConfig.silero_vad.min_silence_duration = 0.15f;
-        g_bargeInVad = SherpaOnnxCreateVoiceActivityDetector(&bargeInVadConfig, 5.0f);
-        g_vadLoaded.store(g_vad != nullptr || g_bargeInVad != nullptr);
-        OH_LOG_INFO(LOG_APP, "ohos_BARGE_VAD: %{public}s", g_bargeInVad ? "created" : "unavailable");
-    } else {
-        OH_LOG_INFO(LOG_APP, "ohos_ASR no VAD model found, running without VAD");
-    }
-
-    } // end prewarm skip
-
-
-    // --- 引擎恢复路径：Recognizer 存活但 stream/VAD 被销毁时快速重建 ---
-    if (g_asrRecognizer && !g_asrStream) {
-        g_asrStream = const_cast<SherpaOnnxOnlineStream*>(
-            SherpaOnnxCreateOnlineStream(g_asrRecognizer));
-        OH_LOG_INFO(LOG_APP, "ohos_ASR stream recreated (fast recovery path)");
-    }
-    if (g_asrRecognizer && !g_vad && !vadModelPath.empty()) {
-        FILE* fVad = fopen(vadModelPath.c_str(), "rb");
-        if (fVad) {
-            fclose(fVad);
-            SherpaOnnxSileroVadModelConfig sileroConfig;
-            memset(&sileroConfig, 0, sizeof(sileroConfig));
-            sileroConfig.model = vadModelPath.c_str();
-            sileroConfig.threshold = 0.3f;
-            sileroConfig.min_speech_duration = 0.3f;
-            sileroConfig.min_silence_duration = 0.5f;
-            sileroConfig.window_size = 512;
-            sileroConfig.max_speech_duration = 30.0f;
-
-            SherpaOnnxVadModelConfig vadConfig;
-            memset(&vadConfig, 0, sizeof(vadConfig));
-            vadConfig.silero_vad = sileroConfig;
-            vadConfig.sample_rate = 16000;
-            vadConfig.num_threads = 1;
-            vadConfig.provider = "cpu";
-            vadConfig.debug = 1;
-
-            g_vad = SherpaOnnxCreateVoiceActivityDetector(&vadConfig, 30.0f);
-            SherpaOnnxVadModelConfig bargeInVadConfig = vadConfig;
-            bargeInVadConfig.silero_vad.threshold = 0.42f;
-            bargeInVadConfig.silero_vad.min_speech_duration = 0.08f;
-            bargeInVadConfig.silero_vad.min_silence_duration = 0.15f;
-            g_bargeInVad = SherpaOnnxCreateVoiceActivityDetector(&bargeInVadConfig, 5.0f);
-            g_vadLoaded.store(g_vad != nullptr || g_bargeInVad != nullptr);
-            OH_LOG_INFO(LOG_APP, "ohos_ASR VAD recreated (fast recovery path)");
-            OH_LOG_INFO(LOG_APP, "ohos_BARGE_VAD: recreated=%{public}d", g_bargeInVad != nullptr);
-        }
-    }
-
-    if (!g_asrStream) {
-        napi_throw_error(env, nullptr, "Failed to create ASR input stream");
-        return nullptr;
-    }
-
-    // --- 创建 TSFN 回调（预热模式不创建 TSFN 和线程）---
     if (prewarmMode) {
         // 算子预热：喂一段静音让 CPU/NPU 缓存加载模型权重
         if (g_asrRecognizer && g_asrStream) {
@@ -867,9 +847,7 @@ static napi_value StartAssistant(napi_env env, napi_callback_info info) {
         auto saEnd = std::chrono::steady_clock::now();
         auto saMs = std::chrono::duration_cast<std::chrono::milliseconds>(saEnd - saStart).count();
         OH_LOG_INFO(LOG_APP, "OHOS_load: ASR prewarm done in %{public}lld ms", (long long)saMs);
-        napi_value result;
-        napi_get_undefined(env, &result);
-        return result;
+        return;
     }
 
     // TSFN 已在 SetDuplexCallbacks 中注册，ASR 结果通过状态机 Action 回调传递
@@ -884,20 +862,115 @@ static napi_value StartAssistant(napi_env env, napi_callback_info info) {
     ResetFeedAudioState();
     g_asrResetRequested.store(true);
     g_isAsrRunning.store(true);
-    g_asrThread = std::thread(BackgroundAsrThread);
+    g_asrThread = std::thread(useParaformer ? BackgroundParaformerThread : BackgroundAsrThread);
     g_asrPrewarmed.store(true);
     OH_LOG_INFO(LOG_APP, "ohos_ASR Assistant started, background thread launched");
     MetricsCollector::RecordProcessMemorySnapshot();
     auto saEnd = std::chrono::steady_clock::now();
     auto saMs = std::chrono::duration_cast<std::chrono::milliseconds>(saEnd - saStart).count();
     OH_LOG_INFO(LOG_APP, "OHOS_load: ASR init done in %{public}lld ms", (long long)saMs);
+}
 
+static std::string ReadAsrStartString(napi_env env, napi_value value) {
+    size_t length = 0;
+    if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok) {
+        throw std::invalid_argument("ASR paths must be strings");
+    }
+    std::vector<char> bytes(length + 1);
+    napi_get_value_string_utf8(env, value, bytes.data(), bytes.size(), &length);
+    return std::string(bytes.data(), length);
+}
+
+static napi_value StartAssistant(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value argv[5];
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    bool useParaformer = false;
+    if (argc < 4 || (argc >= 5 && napi_get_value_bool(env, argv[4], &useParaformer) != napi_ok)) {
+        napi_throw_type_error(env, nullptr, "Invalid startAssistant arguments");
+        return nullptr;
+    }
+    try {
+        StartAsrEngine(ReadAsrStartString(env, argv[0]), ReadAsrStartString(env, argv[1]),
+            useParaformer, ReadAsrStartString(env, argv[2]) == "__prewarm__");
+    } catch (const std::exception& error) {
+        napi_throw_error(env, nullptr, error.what());
+        return nullptr;
+    }
     napi_value result;
     napi_get_undefined(env, &result);
     return result;
 }
 
-// --- NAPI: feedAudio(pcmData: ArrayBuffer) ---
+struct StartAsrWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string modelDir;
+    std::string vadPath;
+    std::string error;
+    bool useParaformer = false;
+};
+
+static napi_value StartAssistantAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3];
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    auto task = std::make_unique<StartAsrWork>();
+    if (argc < 3 || napi_get_value_bool(env, argv[2], &task->useParaformer) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "Expected ASR path, VAD path, and a model flag");
+        return nullptr;
+    }
+    try {
+        task->modelDir = ReadAsrStartString(env, argv[0]);
+        task->vadPath = ReadAsrStartString(env, argv[1]);
+    } catch (const std::exception& error) {
+        napi_throw_type_error(env, nullptr, error.what());
+        return nullptr;
+    }
+    napi_value promise = nullptr;
+    napi_value name = nullptr;
+    if (napi_create_promise(env, &task->deferred, &promise) != napi_ok) {
+        napi_throw_error(env, nullptr, "Cannot create ASR start promise");
+        return nullptr;
+    }
+    napi_create_string_utf8(env, "StartAsrEngine", NAPI_AUTO_LENGTH, &name);
+    const auto execute = [](napi_env, void* data) {
+        auto& work = *static_cast<StartAsrWork*>(data);
+        try {
+            StartAsrEngine(work.modelDir, work.vadPath, work.useParaformer, false);
+        } catch (const std::exception& error) {
+            work.error = error.what();
+        }
+    };
+    const auto complete = [](napi_env completedEnv, napi_status status, void* data) {
+        std::unique_ptr<StartAsrWork> work(static_cast<StartAsrWork*>(data));
+        napi_value result;
+        if (status == napi_ok && work->error.empty()) {
+            napi_get_undefined(completedEnv, &result);
+            napi_resolve_deferred(completedEnv, work->deferred, result);
+        } else {
+            napi_value message;
+            napi_create_string_utf8(completedEnv, work->error.empty() ? "ASR startup interrupted" : work->error.c_str(),
+                NAPI_AUTO_LENGTH, &message);
+            napi_create_error(completedEnv, nullptr, message, &result);
+            napi_reject_deferred(completedEnv, work->deferred, result);
+        }
+        napi_delete_async_work(completedEnv, work->work);
+    };
+    if (napi_create_async_work(env, nullptr, name, execute, complete, task.get(), &task->work) != napi_ok ||
+        napi_queue_async_work(env, task->work) != napi_ok) {
+        if (task->work) napi_delete_async_work(env, task->work);
+        napi_value message;
+        napi_value error;
+        napi_create_string_utf8(env, "Cannot queue ASR initialization", NAPI_AUTO_LENGTH, &message);
+        napi_create_error(env, nullptr, message, &error);
+        napi_reject_deferred(env, task->deferred, error);
+        return promise;
+    }
+    task.release();
+    return promise;
+}
+
 static napi_value FeedAudio(napi_env env, napi_callback_info info) {
     if (!g_isAsrRunning.load()) return nullptr;
 
@@ -1120,6 +1193,7 @@ static napi_value FeedAudio(napi_env env, napi_callback_info info) {
 
 // --- NAPI: stopAssistant ---
 static napi_value StopAssistant(napi_env env, napi_callback_info info) {
+    std::lock_guard<std::mutex> lifecycleLock(g_asrLifecycleMutex);
     OH_LOG_INFO(LOG_APP, "ohos_ASR StopAssistant called");
     g_isAsrRunning.store(false);
     if (g_asrThread.joinable()) g_asrThread.join();
@@ -1140,6 +1214,7 @@ static napi_value StopAssistant(napi_env env, napi_callback_info info) {
         if (g_ttsEngine) {
             SherpaOnnxDestroyOfflineTts(g_ttsEngine);
             g_ttsEngine = nullptr;
+            g_ttsLoaded.store(false);
             g_ttsModelDir.clear();
             OH_LOG_INFO(LOG_APP, "ohos_TTS_ENGINE: released");
         }
@@ -1297,42 +1372,61 @@ static bool FileExists(const std::string& path) {
 }
 
 // 初始化或复用 TTS 引擎
-static bool EnsureTtsEngine(const std::string& modelDir) {
+static bool EnsureTtsEngine(const std::string& modelDir, bool requireAsrRunning = false) {
     std::lock_guard<std::mutex> lock(g_ttsMutex);
+    if (requireAsrRunning && !g_isAsrRunning.load()) return false;
     if (g_ttsEngine && g_ttsModelDir == modelDir) return true;
     if (g_ttsEngine) {
         SherpaOnnxDestroyOfflineTts(g_ttsEngine);
         g_ttsEngine = nullptr;
+        g_ttsLoaded.store(false);
         g_ttsModelDir.clear();
     }
 
-    const std::string modelPath = modelDir + "/model.onnx";
-    const std::string tokensPath = modelDir + "/tokens.txt";
-    const std::string lexiconPath = modelDir + "/lexicon.txt";
+    const std::string matchaDir = modelDir + "/matcha";
+    const bool useMatcha = FileExists(matchaDir + "/files.txt");
+    const std::string activeDir = useMatcha ? matchaDir : modelDir;
+    const std::string modelPath = activeDir + (useMatcha ? "/model-steps-3.onnx" : "/model.onnx");
+    const std::string tokensPath = activeDir + "/tokens.txt";
+    const std::string lexiconPath = activeDir + "/lexicon.txt";
+    const std::string vocoderPath = activeDir + "/vocos-16khz-univ.onnx";
+    const std::string dataDir = activeDir + "/espeak-ng-data";
+    const std::string ruleFsts = activeDir + "/phone-zh.fst," + activeDir + "/date-zh.fst," +
+        activeDir + "/number-zh.fst";
     const bool hasLexicon = FileExists(lexiconPath);
-    if (!FileExists(modelPath) || !FileExists(tokensPath)) {
-        OH_LOG_ERROR(LOG_APP, "ohos_TTS_ENGINE: model files not found in %{public}s", modelDir.c_str());
+    if (!FileExists(modelPath) || !FileExists(tokensPath) ||
+        (useMatcha && (!hasLexicon || !FileExists(vocoderPath)))) {
+        OH_LOG_ERROR(LOG_APP, "ohos_TTS_ENGINE: model files not found in %{public}s", activeDir.c_str());
         return false;
     }
 
-    SherpaOnnxOfflineTtsVitsModelConfig vits{};
-    vits.model = modelPath.c_str();
-    vits.tokens = tokensPath.c_str();
-    vits.lexicon = hasLexicon ? lexiconPath.c_str() : "";
-    vits.data_dir = "";
-    vits.noise_scale = 0.667f;
-    vits.noise_scale_w = 0.8f;
-    vits.length_scale = 1.0f;
-
     SherpaOnnxOfflineTtsModelConfig model{};
-    model.vits = vits;
+    if (useMatcha) {
+        model.matcha.acoustic_model = modelPath.c_str();
+        model.matcha.vocoder = vocoderPath.c_str();
+        model.matcha.tokens = tokensPath.c_str();
+        model.matcha.lexicon = lexiconPath.c_str();
+        model.matcha.data_dir = dataDir.c_str();
+        model.matcha.noise_scale = 1.0f;
+        model.matcha.length_scale = 1.0f;
+    } else {
+        model.vits.model = modelPath.c_str();
+        model.vits.tokens = tokensPath.c_str();
+        model.vits.lexicon = hasLexicon ? lexiconPath.c_str() : "";
+        model.vits.data_dir = "";
+        model.vits.noise_scale = 0.667f;
+        model.vits.noise_scale_w = 0.8f;
+        model.vits.length_scale = 1.0f;
+    }
     model.num_threads = g_ttsNumThreads.load();
     model.debug = 1;
     model.provider = "cpu";
 
     SherpaOnnxOfflineTtsConfig config{};
     config.model = model;
+    if (useMatcha) config.rule_fsts = ruleFsts.c_str();
     config.max_num_sentences = 2;
+    OH_LOG_INFO(LOG_APP, "ohos_TTS_ENGINE: loading %{public}s", useMatcha ? "Matcha+Vocos" : "VITS");
 
     const auto start = std::chrono::steady_clock::now();
     g_ttsEngine = SherpaOnnxCreateOfflineTts(&config);
@@ -1343,11 +1437,48 @@ static bool EnsureTtsEngine(const std::string& modelDir) {
         return false;
     }
     g_ttsModelDir = modelDir;
+    g_ttsLoaded.store(true);
     MetricsCollector::Record(MetricType::TtsThreadCount, static_cast<double>(model.num_threads));
     OH_LOG_INFO(LOG_APP, "ohos_TTS_ENGINE: created in %{public}lld ms, sr=%{public}d",
                 static_cast<long long>(loadMs), SherpaOnnxOfflineTtsSampleRate(g_ttsEngine));
     return true;
 }
+
+static napi_value PreloadTtsEngine(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg;
+    if (napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) != napi_ok || argc != 1) return nullptr;
+    size_t size = 0;
+    if (napi_get_value_string_utf8(env, arg, nullptr, 0, &size) != napi_ok || size == 0) return nullptr;
+    std::string dir(size, '\0');
+    if (napi_get_value_string_utf8(env, arg, &dir[0], size + 1, &size) != napi_ok) return nullptr;
+    dir.resize(size);
+    if (g_ttsLoaded.load() || g_ttsPreloading.exchange(true)) return nullptr;
+    try {
+        std::thread([dir = std::move(dir)]() {
+            OH_LOG_INFO(LOG_APP, "OHOS_TTS_PRELOAD: started");
+            const bool loaded = EnsureTtsEngine(dir, true);
+            g_ttsPreloading.store(false);
+            OH_LOG_INFO(LOG_APP, "OHOS_TTS_PRELOAD: ready=%{public}d", static_cast<int>(loaded));
+        }).detach();
+    } catch (const std::exception& error) {
+        g_ttsPreloading.store(false);
+        OH_LOG_WARN(LOG_APP, "OHOS_TTS_PRELOAD: worker failed: %{public}s", error.what());
+    }
+    return nullptr;
+}
+static void PostTtsDone(TtsCallbackContext* ctx, int32_t sampleRate) {
+    auto done = std::make_unique<TtsAudioChunk>();
+    done->pcmData = nullptr;
+    done->sampleCount = 0;
+    done->progress = 2.0f;
+    done->sampleRate = sampleRate;
+    done->generation = ctx->generation;
+    if (napi_call_threadsafe_function(ctx->tsfn, done.get(), napi_tsfn_blocking) == napi_ok) {
+        done.release();
+    }
+}
+
 void BackgroundTtsThread(void* data) {
     TtsCallbackContext* ctx = static_cast<TtsCallbackContext*>(data);
     ctx->isGenerating->store(true);
@@ -1367,7 +1498,7 @@ void BackgroundTtsThread(void* data) {
     if (!EnsureTtsEngine(modelDir)) {
         OH_LOG_ERROR(LOG_APP, "ohos_TTS engine init failed");
         ctx->isGenerating->store(false);
-        napi_call_threadsafe_function(ctx->tsfn, nullptr, napi_tsfn_nonblocking);
+        if (ctx->generation == g_ttsGeneration.load()) PostTtsDone(ctx, 0);
         napi_release_threadsafe_function(ctx->tsfn, napi_tsfn_release);
         delete ctx->isGenerating;
         delete ctx;
@@ -1388,6 +1519,7 @@ void BackgroundTtsThread(void* data) {
     if (!tts) {
         g_ttsMutex.unlock();
         OH_LOG_ERROR(LOG_APP, "ohos_TTS engine disappeared before generation");
+        if (ctx->generation == g_ttsGeneration.load()) PostTtsDone(ctx, 0);
         ctx->isGenerating->store(false);
         napi_release_threadsafe_function(ctx->tsfn, napi_tsfn_release);
         delete ctx->isGenerating;
@@ -1430,13 +1562,7 @@ void BackgroundTtsThread(void* data) {
 
     const bool cancelled = ctx->generation != g_ttsGeneration.load();
     if (!cancelled) {
-        TtsAudioChunk* done = new TtsAudioChunk;
-        done->pcmData = nullptr;
-        done->sampleCount = 0;
-        done->progress = 2.0f;
-        done->sampleRate = t_streamingSampleRate;
-        done->generation = ctx->generation;
-        napi_call_threadsafe_function(ctx->tsfn, done, napi_tsfn_blocking);
+        PostTtsDone(ctx, t_streamingSampleRate);
     } else {
         OH_LOG_INFO(LOG_APP, "ohos_TTS: generation %{public}llu cancelled after %{public}d chunks",
             static_cast<unsigned long long>(ctx->generation), t_streamingChunkCount);
@@ -1786,17 +1912,21 @@ static napi_value ReleaseTtsEngine(napi_env env, napi_callback_info info) {
         napi_get_boolean(env, false, &result);
         return result;
     }
+    std::unique_lock<std::mutex> engineLock(g_ttsMutex, std::try_to_lock);
+    if (!engineLock.owns_lock()) {
+        napi_value result;
+        napi_get_boolean(env, false, &result);
+        return result;
+    }
     g_ttsGeneration.fetch_add(1);
     g_ttsFlowCv.notify_all();
     bool released = false;
-    {
-        std::lock_guard<std::mutex> lock(g_ttsMutex);
-        if (g_ttsEngine) {
-            SherpaOnnxDestroyOfflineTts(g_ttsEngine);
-            g_ttsEngine = nullptr;
-            g_ttsModelDir.clear();
-            released = true;
-        }
+    if (g_ttsEngine) {
+        SherpaOnnxDestroyOfflineTts(g_ttsEngine);
+        g_ttsEngine = nullptr;
+        g_ttsLoaded.store(false);
+        g_ttsModelDir.clear();
+        released = true;
     }
     // Do not carry an old renderer acknowledgement / backpressure balance into
     // a lazily-created engine on the next turn.
@@ -2045,6 +2175,7 @@ static napi_value SetTtsNumThreads(napi_env env, napi_callback_info info) {
         if (g_ttsEngine) {
             SherpaOnnxDestroyOfflineTts(g_ttsEngine);
             g_ttsEngine = nullptr;
+            g_ttsLoaded.store(false);
             g_ttsModelDir.clear();
         }
     }
@@ -2510,19 +2641,59 @@ static napi_value SetLocalLlmDiagnosticTokens(napi_env env, napi_callback_info i
     return result;
 }
 
-// NAPI: callLocalLlm(text, historyJson, onToken, onComplete)
+static napi_value ConfigureMnnDataset(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    size_t length = 0;
+    napi_value argument = nullptr;
+    napi_get_cb_info(env, info, &argc, &argument, nullptr, nullptr);
+    if (!argc || napi_get_value_string_utf8(env, argument, nullptr, 0, &length) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "MNN config path must be a string");
+        return nullptr;
+    }
+    std::vector<char> path(length + 1);
+    napi_get_value_string_utf8(env, argument, path.data(), path.size(), &length);
+    std::lock_guard<std::mutex> lock(g_localLlmMutex);
+    g_mnnDatasetEngine.reset();
+    bool ok = !length;
+    if (length) {
+        try {
+            auto engine = std::make_unique<GgufLlmEngine>();
+            ok = engine->InitMnnDataset(std::string(path.data(), length));
+            if (ok) g_mnnDatasetEngine = std::move(engine);
+        } catch (const std::exception& error) {
+            OH_LOG_ERROR(LOG_APP, "MNN dataset initialization failed: %{public}s", error.what());
+        }
+    }
+    napi_value result;
+    napi_get_boolean(env, ok, &result);
+    return result;
+}
+
+// NAPI: callLocalLlm(text, historyJson, onToken, onComplete, evaluation?, reuseEvaluationPrefix?)
 // 流式调用本地 LLM（需先调用 initLocalLlm）
 static napi_value CallLocalLlm(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value argv[4];
+    size_t argc = 6;
+    napi_value argv[6];
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     if (argc < 4) return nullptr;
+    bool evaluation = false;
+    if (argc >= 5 && napi_get_value_bool(env, argv[4], &evaluation) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "evaluation must be boolean");
+        return nullptr;
+    }
+
+    bool reuseEvaluationPrefix = false;
+    if (argc >= 6 && napi_get_value_bool(env, argv[5], &reuseEvaluationPrefix) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "reuseEvaluationPrefix must be boolean");
+        return nullptr;
+    }
 
     // Keep the instance alive until CallStreaming registers the async worker.
     std::unique_lock<std::mutex> engineLock(g_localLlmMutex);
+    auto* engine = evaluation && g_mnnDatasetEngine ? g_mnnDatasetEngine.get() : g_localLlmEngine.get();
 
     // 引擎未初始化
-    if (!g_localLlmEngine || !g_localLlmEngine->IsInitialized()) {
+    if (!engine || !engine->IsInitialized()) {
         OH_LOG_ERROR(LOG_APP, "ohos_LLM: callLocalLlm but engine not initialized");
         // 通过完成回调返回错误
         if (argc >= 4) {
@@ -2572,7 +2743,7 @@ static napi_value CallLocalLlm(napi_env env, napi_callback_info info) {
     OH_LOG_INFO(LOG_APP, "ohos_LLM: local request context messages=%{public}zu", messages.size());
 
     // 流式调用
-    g_localLlmEngine->CallStreaming(
+    engine->CallStreaming(
         messages,
         [callbackContext](const std::string& token) -> bool {
             if (callbackContext->token) {
@@ -2602,10 +2773,18 @@ static napi_value CallLocalLlm(napi_env env, napi_callback_info info) {
                 napi_release_threadsafe_function(callbackContext->complete, napi_tsfn_release);
                 callbackContext->complete = nullptr;
             }
-        }
+        }, evaluation, reuseEvaluationPrefix
     );
     engineLock.unlock();
 
+    napi_value result;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
+static napi_value InvalidateLocalLlmPrefix(napi_env env, napi_callback_info) {
+    std::lock_guard<std::mutex> lock(g_localLlmMutex);
+    if (g_localLlmEngine) g_localLlmEngine->InvalidatePromptCache();
     napi_value result;
     napi_get_undefined(env, &result);
     return result;
@@ -2674,11 +2853,9 @@ static napi_value GetRuntimeMemorySnapshot(napi_env env, napi_callback_info info
         fclose(proc);
     }
 
-    bool ttsLoaded = false;
-    {
-        std::lock_guard<std::mutex> lock(g_ttsMutex);
-        ttsLoaded = g_ttsEngine != nullptr;
-    }
+    // A streaming reply can synthesize while the UI collects a snapshot.
+    // Reading model residency must not wait behind a whole sentence.
+    const bool ttsLoaded = g_ttsLoaded.load();
     bool llmLoaded = false;
     {
         std::lock_guard<std::mutex> lock(g_localLlmMutex);
@@ -3018,6 +3195,154 @@ static napi_value RunVadPcmParity(napi_env env, napi_callback_info info)
     const VadParityResult result = VadParityRunner::Run(paths[0], paths[1], 0,
         static_cast<const int16_t*>(pcm), byteLength / sizeof(int16_t), false);
     return JsonStringResult(env, VadParityResultToJson(result));
+}
+
+struct GoldenAsrWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string request;
+    nlohmann::json result;
+};
+
+static void ExecuteGoldenAsr(napi_env, void* data) {
+    auto& task = *static_cast<GoldenAsrWork*>(data);
+    try {
+        const auto request = nlohmann::json::parse(task.request);
+        const std::string directory = request.at("modelDir").get<std::string>();
+        auto mode = request.at("model").get<std::string>();
+        const std::string small = directory + "/small-ctc/";
+        const std::string ort = small + "model.optimized.ort";
+        if (mode == "auto") {
+            const auto paraformer = directory + "/paraformer/";
+            if (access((paraformer + "model.int8.onnx").c_str(), R_OK) == 0 &&
+                access((paraformer + "tokens.txt").c_str(), R_OK) == 0) {
+                mode = "paraformer";
+            } else {
+                mode = HasPreparedCtcOrtModel(ort) && access((small + "model.int8.onnx").c_str(), R_OK) == 0 &&
+                access((small + "tokens.txt").c_str(), R_OK) == 0 &&
+                access((small + "force-onnx").c_str(), F_OK) != 0 ? "ort" : "original";
+            }
+        }
+        if (mode == "paraformer-preopt") PrepareParaformerOnnx(directory + "/paraformer");
+        const auto start = std::chrono::steady_clock::now();
+        OfflineAsr offline(nullptr, SherpaOnnxDestroyOfflineRecognizer);
+        std::unique_ptr<const SherpaOnnxOnlineRecognizer, decltype(&SherpaOnnxDestroyOnlineRecognizer)>
+            recognizer(nullptr, SherpaOnnxDestroyOnlineRecognizer);
+        if (mode == "paraformer" || mode == "paraformer-preopt") {
+            offline = CreateParaformerRecognizer(directory + "/paraformer", mode == "paraformer-preopt");
+        } else {
+            const bool original = mode == "original";
+            if (!original && mode != "onnx" && mode != "ort") throw std::runtime_error("Unknown ASR model");
+            if (mode == "ort" && !HasPreparedCtcOrtModel(ort)) throw std::runtime_error("ASR ORT asset is missing");
+            const std::string encoder = directory + "/encoder-epoch-99-avg-1.int8.onnx";
+            const std::string decoder = directory + "/decoder-epoch-99-avg-1.int8.onnx";
+            const std::string joiner = directory + "/joiner-epoch-99-avg-1.onnx";
+            const std::string model = mode == "ort" ? ort : small + "model.int8.onnx";
+            const std::string tokens = (original ? directory + "/" : small) + "tokens.txt";
+            for (const auto& file : original ? std::vector<std::string>{encoder, decoder, joiner, tokens}
+                                            : std::vector<std::string>{model, tokens}) {
+                if (access(file.c_str(), R_OK) != 0) throw std::runtime_error("Missing model asset: " + file);
+            }
+            SherpaOnnxOnlineRecognizerConfig config{};
+            config.feat_config.sample_rate = 16000;
+            config.feat_config.feature_dim = 80;
+            config.model_config.tokens = tokens.c_str();
+            config.model_config.provider = "cpu";
+            config.model_config.num_threads = 2;
+            config.model_config.model_type = "";
+            if (original) {
+                config.model_config.transducer.encoder = encoder.c_str();
+                config.model_config.transducer.decoder = decoder.c_str();
+                config.model_config.transducer.joiner = joiner.c_str();
+            } else {
+                config.model_config.zipformer2_ctc.model = model.c_str();
+            }
+            config.decoding_method = "greedy_search";
+            config.max_active_paths = 4;
+            recognizer.reset(SherpaOnnxCreateOnlineRecognizer(&config));
+            if (!recognizer) throw std::runtime_error("Cannot create ASR recognizer");
+        }
+        const auto elapsed = [](auto began) {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+        };
+        task.result = {{"model", mode}, {"init_ms", elapsed(start)}, {"results", nlohmann::json::array()}};
+        const auto decode = [&](const std::string& path) {
+            const std::unique_ptr<const SherpaOnnxWave, decltype(&SherpaOnnxFreeWave)>
+                audio(SherpaOnnxReadWave(path.c_str()), SherpaOnnxFreeWave);
+            if (!audio || audio->sample_rate != 16000) throw std::runtime_error("Invalid WAV: " + path);
+            const auto begin = std::chrono::steady_clock::now();
+            std::string text;
+            if (offline) {
+                text = DecodeParaformer(offline, audio->samples, audio->num_samples);
+            } else {
+                const std::unique_ptr<const SherpaOnnxOnlineStream, decltype(&SherpaOnnxDestroyOnlineStream)>
+                    stream(SherpaOnnxCreateOnlineStream(recognizer.get()), SherpaOnnxDestroyOnlineStream);
+                if (!stream) throw std::runtime_error("Cannot create ASR stream");
+                SherpaOnnxOnlineStreamAcceptWaveform(stream.get(), 16000, audio->samples, audio->num_samples);
+                SherpaOnnxOnlineStreamInputFinished(stream.get());
+                while (SherpaOnnxIsOnlineStreamReady(recognizer.get(), stream.get())) {
+                    SherpaOnnxDecodeOnlineStream(recognizer.get(), stream.get());
+                }
+                const std::unique_ptr<const SherpaOnnxOnlineRecognizerResult, decltype(&SherpaOnnxDestroyOnlineRecognizerResult)>
+                    result(SherpaOnnxGetOnlineStreamResult(recognizer.get(), stream.get()),
+                        SherpaOnnxDestroyOnlineRecognizerResult);
+                text = result && result->text ? result->text : "";
+            }
+            return nlohmann::json{{"text", text},
+                {"elapsed_ms", elapsed(begin)}, {"audio_s", audio->num_samples / 16000.0}};
+        };
+        const auto& paths = request.at("paths");
+        if (!paths.empty()) decode(paths.front().get<std::string>());
+        const auto progressPath = request.value("progressPath", std::string());
+        for (const auto& path : paths) {
+            task.result["results"].push_back(decode(path.get<std::string>()));
+            if (!progressPath.empty()) {
+                const auto pending = progressPath + ".tmp";
+                std::ofstream progress(pending, std::ios::trunc);
+                progress << task.result["results"].size() << '\n';
+                progress.close();
+                if (progress) std::rename(pending.c_str(), progressPath.c_str());
+            }
+        }
+    } catch (const std::exception& error) {
+        task.result = {{"error", error.what()}};
+    }
+}
+
+static napi_value RunGoldenAsr(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argument = nullptr;
+    size_t length = 0;
+    napi_get_cb_info(env, info, &argc, &argument, nullptr, nullptr);
+    if (!argc || napi_get_value_string_utf8(env, argument, nullptr, 0, &length) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "ASR request must be JSON");
+        return nullptr;
+    }
+    auto task = std::make_unique<GoldenAsrWork>();
+    std::vector<char> input(length + 1);
+    napi_get_value_string_utf8(env, argument, input.data(), input.size(), &length);
+    task->request.assign(input.data(), length);
+    napi_value promise = nullptr;
+    napi_value name = nullptr;
+    if (napi_create_promise(env, &task->deferred, &promise) != napi_ok) {
+        napi_throw_error(env, nullptr, "Cannot create ASR evaluation promise");
+        return nullptr;
+    }
+    napi_create_string_utf8(env, "GoldenAsr", NAPI_AUTO_LENGTH, &name);
+    const auto complete = [](napi_env completedEnv, napi_status status, void* payload) {
+        std::unique_ptr<GoldenAsrWork> completed(static_cast<GoldenAsrWork*>(payload));
+        const auto result = status == napi_ok ? completed->result : nlohmann::json{{"error", "ASR cancelled"}};
+        napi_resolve_deferred(completedEnv, completed->deferred, JsonStringResult(completedEnv, result));
+        napi_delete_async_work(completedEnv, completed->work);
+    };
+    if (napi_create_async_work(env, nullptr, name, ExecuteGoldenAsr, complete, task.get(), &task->work) != napi_ok ||
+        napi_queue_async_work(env, task->work) != napi_ok) {
+        if (task->work) napi_delete_async_work(env, task->work);
+        napi_resolve_deferred(env, task->deferred, JsonStringResult(env, R"({"error":"Cannot queue ASR work"})"));
+        return promise;
+    }
+    task.release();
+    return promise;
 }
 
 struct VadStabilityAsyncWork {
@@ -3499,6 +3824,7 @@ extern "C" napi_value Init(napi_env env, napi_value exports) {
         // Benchmark 压测引擎
         { "runBenchmark", 0, RunBenchmark, 0, 0, 0, napi_default, 0 },
         { "startStreamingTtsWithSpeed", 0, StartStreamingTtsWithSpeed, 0, 0, 0, napi_default, 0 },
+        { "preloadTtsEngine", 0, PreloadTtsEngine, 0, 0, 0, napi_default, 0 },
         { "setTtsNumThreads", 0, SetTtsNumThreads, 0, 0, 0, napi_default, 0 },
         { "stopTts", 0, StopTts, 0, 0, 0, napi_default, 0 },
         { "releaseTtsEngine", 0, ReleaseTtsEngine, 0, 0, 0, napi_default, 0 },
@@ -3506,6 +3832,7 @@ extern "C" napi_value Init(napi_env env, napi_value exports) {
         { "endTtsLifecycleLease", 0, EndTtsLifecycleLease, 0, 0, 0, napi_default, 0 },
         { "ackTtsChunk", 0, AckTtsChunk, 0, 0, 0, napi_default, 0 },
         { "startAssistant", 0, StartAssistant, 0, 0, 0, napi_default, 0 },
+        { "startAssistantAsync", 0, StartAssistantAsync, 0, 0, 0, napi_default, 0 },
         { "feedAudio", 0, FeedAudio, 0, 0, 0, napi_default, 0 },
         { "finishAsrUtterance", 0, FinishAsrUtterance, 0, 0, 0, napi_default, 0 },
         { "stopAssistant", 0, StopAssistant, 0, 0, 0, napi_default, 0 },
@@ -3526,9 +3853,12 @@ extern "C" napi_value Init(napi_env env, napi_value exports) {
         { "setLocalLlmDiagnosticTokens", 0, SetLocalLlmDiagnosticTokens, 0, 0, 0, napi_default, 0 },
         { "callLocalLlm", 0, CallLocalLlm, 0, 0, 0, napi_default, 0 },
         { "isLocalLlmAvailable", 0, IsLocalLlmAvailable, 0, 0, 0, napi_default, 0 },
+        { "invalidateLocalLlmPrefix", 0, InvalidateLocalLlmPrefix, 0, 0, 0, napi_default, 0 },
         { "releaseLocalLlm", 0, ReleaseLocalLlm, 0, 0, 0, napi_default, 0 },
         { "getRuntimeMemorySnapshot", 0, GetRuntimeMemorySnapshot, 0, 0, 0, napi_default, 0 },
         { "runVoiceLogicRegression", 0, RunVoiceLogicRegression, 0, 0, 0, napi_default, 0 },
+        { "runGoldenAsr", 0, RunGoldenAsr, 0, 0, 0, napi_default, 0 },
+        { "configureMnnDataset", 0, ConfigureMnnDataset, 0, 0, 0, napi_default, 0 },
         { "initMindSporeModel", 0, InitMindSporeModel, 0, 0, 0, napi_default, 0 },
         { "getMindSporeNnrtDevices", 0, GetMindSporeNnrtDevices, 0, 0, 0, napi_default, 0 },
         { "runVadParity", 0, RunVadParity, 0, 0, 0, napi_default, 0 },

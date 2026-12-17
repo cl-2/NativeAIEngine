@@ -21,6 +21,7 @@ import {
   RuntimeMemorySnapshot
 } from '../utils/RuntimeMemoryManager';
 import { MemoryScenarioReport, MemoryScenarioRunner } from '../utils/MemoryScenarioRunner';
+import { DeviceDatasetRunner } from '../utils/DeviceDatasetRunner';
 import { VoiceRegressionReport, VoiceRegressionRunner } from '../utils/VoiceRegressionRunner';
 import {
   LocalLlmRegressionReport,
@@ -158,7 +159,7 @@ export struct DevMetricsPanel {
     this.memoryStages = all.slice(Math.max(0, all.length - 6));
     const footprint: ModelFootprint = RuntimeMemoryManager.getModelFootprint();
     this.modelFootprintText = 'ASR(INT8) ' + footprint.asrMb.toFixed(0) + 'MB · VAD ' +
-      footprint.vadMb.toFixed(1) + 'MB · TTS(VITS) ' + footprint.ttsMb.toFixed(0) +
+      footprint.vadMb.toFixed(1) + 'MB · TTS ' + footprint.ttsMb.toFixed(0) +
       'MB · LLM(Q4_K_M) ' + footprint.llmMb.toFixed(0) + 'MB';
   }
 
@@ -683,6 +684,15 @@ export struct DevMetricsPanel {
   private runLocalLlmRegression(): void {
     if (this.localLlmRegressionRunning) return;
     this.localLlmRegressionRunning = true;
+    const directory: string = getContext().filesDir;
+    if (DeviceDatasetRunner.hasJob(directory)) {
+      DeviceDatasetRunner.run(directory, (status: string): void => {
+        this.exportLog = status;
+      }).catch((error: Error): void => {
+        this.exportLog = error.message;
+      }).finally((): void => { this.localLlmRegressionRunning = false; });
+      return;
+    }
     this.exportLog = '真实 GGUF 回归开始：期间请勿语音对话或切换模型…';
     try {
       LocalLlmRegressionRunner.init(getContext().filesDir);

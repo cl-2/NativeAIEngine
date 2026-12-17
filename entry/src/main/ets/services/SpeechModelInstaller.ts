@@ -1,6 +1,7 @@
 /** Installs bundled ASR/VAD/TTS assets into the application sandbox. */
 import { common } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 import nativeLib from 'libnative_lib.so';
 
 interface BundledModelFile {
@@ -68,8 +69,37 @@ export class SpeechModelInstaller {
       const ok: boolean = await this.copyOne(item);
       if (!ok) console.warn('OHOS_TTS: dict skip: ' + item.rawPath);
     }
-    console.info('OHOS_TTS: Melo dict ready');
+    await this.installMatcha();
     return this.sandboxDir;
+  }
+
+  private async installMatcha(): Promise<void> {
+    const relativeDir: string = 'tts/matcha/';
+    const rawDir: string = 'models/' + relativeDir;
+    const manifest: string = relativeDir + 'files.txt';
+    // The native loader selects Matcha only after all packaged files are verified.
+    try { fileIo.unlinkSync(this.sandboxDir + '/' + manifest); } catch (_) {}
+    try {
+      const data: Uint8Array = await this.context.resourceManager.getRawFileContent(rawDir + 'files.txt');
+      const lines: string[] = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(data).trim().split('\n');
+      for (let i: number = 0; i < lines.length; i++) {
+        const fields: string[] = lines[i].trim().split('\t');
+        if (fields.length !== 2 || !fields[0] || fields[0].includes('..')) throw new Error('Invalid Matcha manifest');
+        const size: number = Number(fields[1]);
+        if (size <= 0 || !Number.isFinite(size)) throw new Error('Invalid Matcha file size');
+        const item: BundledModelFile = {
+          rawPath: rawDir + fields[0], relativeDest: relativeDir + fields[0], expectedSize: size, critical: false
+        };
+        if (!await this.copyOne(item)) throw new Error('Matcha file missing: ' + fields[0]);
+      }
+      const ready: boolean = await this.copyOne({
+        rawPath: rawDir + 'files.txt', relativeDest: manifest, expectedSize: data.byteLength, critical: false
+      });
+      if (!ready) throw new Error('Matcha manifest copy failed');
+      console.info('OHOS_TTS: Matcha + Vocos assets ready');
+    } catch (e) {
+      console.warn('OHOS_TTS: Matcha unavailable, using VITS: ' + String(e));
+    }
   }
 
   private async copyOne(item: BundledModelFile): Promise<boolean> {

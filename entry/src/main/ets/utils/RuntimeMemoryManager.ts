@@ -140,6 +140,10 @@ export class RuntimeMemoryManager {
       modelDir + '/tts/model.onnx',
       modelDir + '/tts/tokens.txt',
       modelDir + '/tts/lexicon.txt',
+      modelDir + '/tts/matcha/model-steps-3.onnx',
+      modelDir + '/tts/matcha/vocos-16khz-univ.onnx',
+      modelDir + '/tts/matcha/tokens.txt',
+      modelDir + '/tts/matcha/lexicon.txt',
     ]);
     const llmBytes: number = this.sumFiles([modelDir + '/llm/model.gguf']);
     const divisor: number = 1024 * 1024;

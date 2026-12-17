@@ -78,6 +78,7 @@ endif()
 set(LLAMA_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../../../cmake/ApplyLlamaPatch.cmake)
 add_subdirectory(third_party/llama.cpp EXCLUDE_FROM_ALL)
+option(OHOS_GGML_Q5_PREFILL_TILE "Reuse Q5_0 and Q6_K FFN weights across four Prefill tokens" ON)
 # Static builds expose ggml-cpu. The runtime-dispatch build exposes one
 # differently named MODULE target per ARM feature tier, so they must receive
 # the same release-grade optimization explicitly even in a Debug HAP.
@@ -91,6 +92,9 @@ foreach(LLAMA_TARGET
         ggml-cpu-armv8.2_2)
     if(TARGET ${LLAMA_TARGET})
         target_compile_options(${LLAMA_TARGET} PRIVATE -O3 -g0)
+        if(OHOS_GGML_Q5_PREFILL_TILE AND OHOS_ARCH STREQUAL "arm64-v8a" AND LLAMA_TARGET MATCHES "^ggml-cpu")
+            target_compile_definitions(${LLAMA_TARGET} PRIVATE GGML_OHOS_Q5_PREFILL_TILE=1)
+        endif()
     endif()
 endforeach()
 
@@ -132,3 +136,16 @@ target_link_libraries(native_lib PRIVATE llama)
 target_link_libraries(native_lib PRIVATE mindspore_lite_ndk)
 target_link_libraries(native_lib PRIVATE hitrace_ndk.z)
 target_link_libraries(native_lib PRIVATE onnxruntime)
+
+# Optional local runtime used by the ARM64 dataset evaluation build.
+set(MNN_EVAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.local/benchmarks/mnn")
+set(MNN_EVAL_SOURCE "${MNN_EVAL_DIR}/MNN-b0239771b07b317a258fbc384683bbd540741406")
+if(OHOS_ARCH STREQUAL "arm64-v8a" AND EXISTS "${MNN_EVAL_DIR}/ohos-arm64/libMNN.so"
+        AND EXISTS "${MNN_EVAL_SOURCE}/transformers/llm/engine/include/llm/llm.hpp")
+    add_library(mnn_dataset_runtime SHARED IMPORTED)
+    set_target_properties(mnn_dataset_runtime PROPERTIES IMPORTED_LOCATION "${MNN_EVAL_DIR}/ohos-arm64/libMNN.so")
+    target_include_directories(native_lib PRIVATE "${MNN_EVAL_SOURCE}/include"
+        "${MNN_EVAL_SOURCE}/transformers/llm/engine/include")
+    target_compile_definitions(native_lib PRIVATE NATIVEAI_MNN_DATASET=1)
+    target_link_libraries(native_lib PRIVATE mnn_dataset_runtime)
+endif()

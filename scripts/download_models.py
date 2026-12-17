@@ -15,6 +15,7 @@ download_models.py — 下载 NativeAIEngine 内置语音模型
   3. 然后就可以用 DevEco Studio 编译了
 """
 
+import argparse
 import os
 import sys
 import zipfile
@@ -253,13 +254,64 @@ def download_core_fallback() -> bool:
 # 主入口
 # ============================================================
 
+def prepare_matcha(source: Path) -> None:
+    """Prepare the optional 16 kHz Matcha bundle and its installation manifest."""
+    required = {
+        "model-steps-3.onnx": 75_717_082,
+        "vocos-16khz-univ.onnx": 53_882_848,
+        "tokens.txt": 21_146,
+        "lexicon.txt": 1_400_278,
+        "phone-zh.fst": 88_630,
+        "date-zh.fst": 59_154,
+        "number-zh.fst": 64_482,
+    }
+    for name, size in required.items():
+        path = source / name
+        if not path.is_file() or path.stat().st_size != size:
+            raise ValueError(f"Unexpected or missing Matcha zh-en file: {path}")
+    data = source / "espeak-ng-data"
+    for name in ("phondata", "phonindex", "phontab", "en_dict", "cmn_dict"):
+        if not (data / name).is_file():
+            raise ValueError(f"Missing eSpeak file: {data / name}")
+    files = [source / name for name in required] + [p for p in data.rglob("*") if p.is_file()]
+    if any(p.stat().st_size <= 0 for p in files):
+        raise ValueError("Matcha bundle contains an empty file")
+
+    dest = RAWFILE_DIR / "tts" / "matcha"
+    if source.resolve() == dest.resolve():
+        raise ValueError("Use the extracted source model directory outside rawfile")
+    dest.mkdir(parents=True, exist_ok=True)
+    manifest = dest / "files.txt"
+    manifest.unlink(missing_ok=True)
+    entries = []
+    for path in sorted(files):
+        relative = path.relative_to(source)
+        target = dest / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+        entries.append(f"{relative.as_posix()}\t{target.stat().st_size}\n")
+    manifest.write_text("".join(entries), encoding="utf-8", newline="\n")
+    print(f"Matcha + Vocos: {len(entries)} files prepared in {dest}")
+
+
 def main():
     print("=" * 60)
     print("  NativeAIEngine — 模型下载工具")
     print("=" * 60)
 
     # 解析参数
-    check_only = "--check" in sys.argv
+    parser = argparse.ArgumentParser(description="Prepare bundled speech models")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="Check core model files")
+    mode.add_argument("--matcha-dir", type=Path, help="Prepare an extracted Matcha zh-en + Vocos 16 kHz bundle")
+    args = parser.parse_args()
+    if args.matcha_dir is not None:
+        try:
+            prepare_matcha(args.matcha_dir)
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"{error}\n")
+        return
+    check_only = args.check
 
     # --- 核心模型 ---
     core_ok = check_core_models()

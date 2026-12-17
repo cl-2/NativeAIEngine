@@ -1,0 +1,156 @@
+{
+  "version": 1,
+  "model_context": 1024,
+  "llm_threads": 4,
+  "llm_batch": 128,
+  "tts_threads": 4,
+  "asr_threads": 2,
+  "llm128": {
+    "prompt": "帮我整理一条提醒。原定周五下午三点的项目例会改到下午四点，地点从二楼小会议室改到三楼报告厅。参加人是项目组全员，大家需要带上本周进度和下周计划。会议预计持续三十分钟，线上参会链接保持不变。请按时间、地点、参加人和准备事项四项输出，每项一行。只保留必要信息。请不要重复旧地址。",
+    "history": "[{\"role\": \"system\", \"content\": \"你是一个离线语音助手。请只依据用户给出的信息，用简短中文回答，不要补充未提供的细节。\"}]"
+  },
+  "llm_long": {
+    "history": "[{\"role\":\"system\",\"content\":\"benchmark\"}]",
+    "repeat_word": "benchmark",
+    "repeat_count": 754,
+    "input_tokens": 768,
+    "decode_tokens": 256
+  },
+  "prefix": [
+    {
+      "id": "ab-base-seed",
+      "prompt": "会议安排在周五下午，地点是二楼会议室；请只回复收到。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}]",
+      "reusePrefix": false,
+      "resetPrefix": true
+    },
+    {
+      "id": "ab-base-repeat",
+      "prompt": "会议安排在周五下午，地点是二楼会议室；请只回复收到。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}]",
+      "reusePrefix": false
+    },
+    {
+      "id": "ab-base-followup",
+      "prompt": "根据刚才的消息，会议在哪一天？只回复星期。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}, {\"role\": \"user\", \"content\": \"会议安排在周五下午，地点是二楼会议室；请只回复收到。\"}, {\"role\": \"assistant\", \"content\": \"收到\"}]",
+      "reusePrefix": false
+    },
+    {
+      "id": "ab-base-edited",
+      "prompt": "根据刚才的消息，会议在哪一天？只回复星期。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}, {\"role\": \"user\", \"content\": \"会议安排在周三下午，地点是二楼会议室；请只回复收到。\"}, {\"role\": \"assistant\", \"content\": \"收到\"}]",
+      "reusePrefix": false
+    },
+    {
+      "id": "ab-base-different",
+      "prompt": "Say only the word hello.",
+      "history": "[{\"role\": \"system\", \"content\": \"Respond briefly in English.\"}]",
+      "reusePrefix": false
+    },
+    {
+      "id": "ab-hit-seed",
+      "prompt": "会议安排在周五下午，地点是二楼会议室；请只回复收到。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}]",
+      "reusePrefix": true,
+      "resetPrefix": true
+    },
+    {
+      "id": "ab-hit-repeat",
+      "prompt": "会议安排在周五下午，地点是二楼会议室；请只回复收到。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}]",
+      "reusePrefix": true
+    },
+    {
+      "id": "ab-hit-followup",
+      "prompt": "根据刚才的消息，会议在哪一天？只回复星期。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}, {\"role\": \"user\", \"content\": \"会议安排在周五下午，地点是二楼会议室；请只回复收到。\"}, {\"role\": \"assistant\", \"content\": \"收到\"}]",
+      "reusePrefix": true
+    },
+    {
+      "id": "ab-hit-edited",
+      "prompt": "根据刚才的消息，会议在哪一天？只回复星期。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}, {\"role\": \"user\", \"content\": \"会议安排在周三下午，地点是二楼会议室；请只回复收到。\"}, {\"role\": \"assistant\", \"content\": \"收到\"}]",
+      "reusePrefix": true
+    },
+    {
+      "id": "ab-hit-different",
+      "prompt": "Say only the word hello.",
+      "history": "[{\"role\": \"system\", \"content\": \"Respond briefly in English.\"}]",
+      "reusePrefix": true
+    },
+    {
+      "id": "ba-hit-seed",
+      "prompt": "会议安排在周五下午，地点是二楼会议室；请只回复收到。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}]",
+      "reusePrefix": true,
+      "resetPrefix": true
+    },
+    {
+      "id": "ba-hit-repeat",
+      "prompt": "会议安排在周五下午，地点是二楼会议室；请只回复收到。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}]",
+      "reusePrefix": true
+    },
+    {
+      "id": "ba-hit-followup",
+      "prompt": "根据刚才的消息，会议在哪一天？只回复星期。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}, {\"role\": \"user\", \"content\": \"会议安排在周五下午，地点是二楼会议室；请只回复收到。\"}, {\"role\": \"assistant\", \"content\": \"收到\"}]",
+      "reusePrefix": true
+    },
+    {
+      "id": "ba-hit-edited",
+      "prompt": "根据刚才的消息，会议在哪一天？只回复星期。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}, {\"role\": \"user\", \"content\": \"会议安排在周三下午，地点是二楼会议室；请只回复收到。\"}, {\"role\": \"assistant\", \"content\": \"收到\"}]",
+      "reusePrefix": true
+    },
+    {
+      "id": "ba-hit-different",
+      "prompt": "Say only the word hello.",
+      "history": "[{\"role\": \"system\", \"content\": \"Respond briefly in English.\"}]",
+      "reusePrefix": true
+    },
+    {
+      "id": "ba-base-seed",
+      "prompt": "会议安排在周五下午，地点是二楼会议室；请只回复收到。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}]",
+      "reusePrefix": false,
+      "resetPrefix": true
+    },
+    {
+      "id": "ba-base-repeat",
+      "prompt": "会议安排在周五下午，地点是二楼会议室；请只回复收到。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}]",
+      "reusePrefix": false
+    },
+    {
+      "id": "ba-base-followup",
+      "prompt": "根据刚才的消息，会议在哪一天？只回复星期。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}, {\"role\": \"user\", \"content\": \"会议安排在周五下午，地点是二楼会议室；请只回复收到。\"}, {\"role\": \"assistant\", \"content\": \"收到\"}]",
+      "reusePrefix": false
+    },
+    {
+      "id": "ba-base-edited",
+      "prompt": "根据刚才的消息，会议在哪一天？只回复星期。",
+      "history": "[{\"role\": \"system\", \"content\": \"你是本地语音助手。请认真阅读上下文，按照最后一条用户指令简洁回答。如果没有实时资料，说明你无法查到，不要编造。回答应使用简体中文并直接提供结论。用户要求只回复给定的短语时，按照要求回复该短语，不要加标点、额外格式或任何解释。\"}, {\"role\": \"user\", \"content\": \"会议安排在周三下午，地点是二楼会议室；请只回复收到。\"}, {\"role\": \"assistant\", \"content\": \"收到\"}]",
+      "reusePrefix": false
+    },
+    {
+      "id": "ba-base-different",
+      "prompt": "Say only the word hello.",
+      "history": "[{\"role\": \"system\", \"content\": \"Respond briefly in English.\"}]",
+      "reusePrefix": false
+    }
+  ],
+  "tts_text": "今天我们一起了解端侧人工智能，它可以在手机上完成语音识别和文本生成。在网络不稳定时，我们仍可以使用本地模型进行对话。对话时需要保持自然的语速，并保证每一句话都能够完整播放。",
+  "tts_speed": 1.0,
+  "pss_interval_sec": 1,
+  "warmup128": 3,
+  "samples128": 30,
+  "warmup_long": 1,
+  "samples_long": 3,
+  "tts_warm_samples": 3,
+  "voice_samples": 5,
+  "conversation_long": "请用八句话介绍武汉，每句话详细一点。",
+  "conversation_short": "请用一句话介绍你自己。"
+}

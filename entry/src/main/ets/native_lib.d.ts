@@ -100,6 +100,7 @@ interface NativeLibModule {
   pingNative(): number;
   prewarmTts(modelDir: string): void;
   startStreamingTtsWithSpeed(text: string, modelDir: string, speed: number, callback: TtsCallback): void;
+  preloadTtsEngine(modelDir: string): void;
   setTtsNumThreads(numThreads: number): number;
   stopTts(): void;
   releaseTtsEngine(): boolean;
@@ -109,7 +110,8 @@ interface NativeLibModule {
   // startAssistant - 启动ASR引擎
   // 参数: (asrModelDir, vadModelPath, kwsModelPath, asrCallback)
   startAssistant(asrModelDir: string, vadModelPath: string, kwsModelPath: string, asrCallback: AsrCallback,
-    useSmallCtc?: boolean): void;
+    useParaformer?: boolean): void;
+  startAssistantAsync(asrModelDir: string, vadModelPath: string, useParaformer: boolean): Promise<void>;
   // setPerfCallback - 单独注册性能监控回调
   setPerfCallback(perfCallback: PerfCallback): void;
   feedAudio(buffer: ArrayBuffer): void;
@@ -119,13 +121,17 @@ interface NativeLibModule {
   // 初始化本地 LLM 引擎（传入模型沙箱目录路径）
   initLocalLlm(modelDir: string): boolean;
   // 流式调用本地 LLM（需先调用 initLocalLlm）
-  callLocalLlm(text: string, historyJson: string, onToken: (token: string) => void, onComplete: (text: string, success: boolean) => void): void;
+  callLocalLlm(text: string, historyJson: string, onToken: (token: string) => void,
+    onComplete: (text: string, success: boolean) => void, evaluation?: boolean, reuseEvaluationPrefix?: boolean): void;
   setLocalLlmDiagnosticTokens(tokens: number): number;
   // 检查本地 LLM 模型文件是否已就绪
   isLocalLlmAvailable(modelDir?: string): boolean;
+  invalidateLocalLlmPrefix(): void;
   releaseLocalLlm(): void;
   getRuntimeMemorySnapshot(): string;
   runVoiceLogicRegression(): string;
+  runGoldenAsr(request: string): Promise<string>;
+  configureMnnDataset(configPath: string): boolean;
   // MindSpore Lite NDK smoke-test APIs. Results are JSON strings.
   initMindSporeModel(modelPath: string, threadCount?: number, enableFp16?: boolean,
     backend?: 'cpu' | 'nnrt' | 'auto', nnrtDeviceName?: string): string;

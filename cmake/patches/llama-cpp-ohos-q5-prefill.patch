@@ -1,0 +1,193 @@
+diff --git a/ggml/src/ggml-cpu/arch/arm/quants.c b/ggml/src/ggml-cpu/arch/arm/quants.c
+index b988abf9..90284df0 100644
+--- a/ggml/src/ggml-cpu/arch/arm/quants.c
++++ b/ggml/src/ggml-cpu/arch/arm/quants.c
+@@ -1029,6 +1029,123 @@ void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
+     *s = sumf;
+ }
+ 
++#if defined(GGML_OHOS_Q5_PREFILL_TILE) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
++static inline void q5_tile_unpack(const block_q5_0 * block, int8x16_t * low, int8x16_t * high) {
++    const uint8_t * bits = block->qh;
++    const uint64_t correction[4] = {
++        table_b2b_1[bits[0]], table_b2b_1[bits[1]], table_b2b_1[bits[2]], table_b2b_1[bits[3]],
++    };
++    const uint8x16_t packed = vld1q_u8(block->qs);
++    *low = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(packed, vdupq_n_u8(15))),
++                    vld1q_s8((const int8_t *) correction));
++    *high = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(packed, 4)),
++                     vld1q_s8((const int8_t *) (correction + 2)));
++}
++
++static inline float32x4_t q5_tile_accumulate(float32x4_t sum, int8x16_t low, int8x16_t high,
++                                      const block_q8_0 * input, float scale) {
++    const int32x4_t zero = vdupq_n_s32(0);
++    const int32x4_t dots = vaddq_s32(
++        ggml_vdotq_s32(zero, low, vld1q_s8(input->qs)),
++        ggml_vdotq_s32(zero, high, vld1q_s8(input->qs + 16)));
++    return vmlaq_n_f32(sum, vcvtq_f32_s32(dots), scale * GGML_CPU_FP16_TO_FP32(input->d));
++}
++
++// Reuse each decoded weight block across four contiguous Q8_0 activation rows.
++void ggml_vec_dot_q5_0_q8_0_tile4(int n, float * output, const void * weights,
++                                  const void * inputs, size_t input_stride) {
++    const block_q5_0 * row = weights;
++    const int blocks = n / QK5_0;
++    assert(n % (2 * QK5_0) == 0);
++    const block_q8_0 * activation[4];
++    for (int i = 0; i < 4; ++i) {
++        activation[i] = (const block_q8_0 *) ((const char *) inputs + i * input_stride);
++    }
++    float32x4_t even[4], odd[4];
++    for (int i = 0; i < 4; ++i) even[i] = odd[i] = vdupq_n_f32(0);
++    for (int k = 0; k < blocks; k += 2) {
++        int8x16_t lo0, hi0, lo1, hi1;
++        q5_tile_unpack(row + k, &lo0, &hi0);
++        q5_tile_unpack(row + k + 1, &lo1, &hi1);
++        const float s0 = GGML_CPU_FP16_TO_FP32(row[k].d);
++        const float s1 = GGML_CPU_FP16_TO_FP32(row[k + 1].d);
++        for (int i = 0; i < 4; ++i) {
++            even[i] = q5_tile_accumulate(even[i], lo0, hi0, &activation[i][k], s0);
++            odd[i] = q5_tile_accumulate(odd[i], lo1, hi1, &activation[i][k + 1], s1);
++        }
++    }
++    for (int i = 0; i < 4; ++i) output[i] = vaddvq_f32(even[i]) + vaddvq_f32(odd[i]);
++}
++#endif
++
++#if defined(GGML_OHOS_Q5_PREFILL_TILE) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_SVE)
++// Keep the packed weights, Q8_K inputs and per-block FP accumulation order.
++// Each decoded weight vector feeds four independent INT8 dot products.
++void ggml_vec_dot_q6_K_q8_K_tile4(int n, float * output, const void * weights,
++                                  const void * inputs, size_t input_stride) {
++    assert(n % QK_K == 0);
++    const block_q6_K * x = weights;
++    const int blocks = n / QK_K;
++    const uint8x16_t mask = vdupq_n_u8(15);
++    const uint8x16_t mask2 = vdupq_n_u8(3);
++    const int32x4_t zero = vdupq_n_s32(0);
++    const block_q8_K * y[4];
++    float sums[4] = {0};
++    for (int c = 0; c < 4; ++c) {
++        y[c] = (const block_q8_K *) ((const char *) inputs + c * input_stride);
++    }
++    for (int i = 0; i < blocks; ++i) {
++        const int8x16_t scales = vld1q_s8(x[i].scales);
++        const int16x8_t scale0 = vmovl_s8(vget_low_s8(scales));
++        const int16x8_t scale1 = vmovl_s8(vget_high_s8(scales));
++        const float scale = GGML_CPU_FP16_TO_FP32(x[i].d);
++        int32_t dots[4] = {0};
++        int32_t offsets[4];
++        for (int c = 0; c < 4; ++c) {
++            const ggml_int16x8x2_t bsums = ggml_vld1q_s16_x2(y[c][i].bsums);
++            const int32x4_t p0 = vaddq_s32(vmull_s16(vget_low_s16(bsums.val[0]), vget_low_s16(scale0)),
++                                           vmull_s16(vget_high_s16(bsums.val[0]), vget_high_s16(scale0)));
++            const int32x4_t p1 = vaddq_s32(vmull_s16(vget_low_s16(bsums.val[1]), vget_low_s16(scale1)),
++                                           vmull_s16(vget_high_s16(bsums.val[1]), vget_high_s16(scale1)));
++            offsets[c] = vaddvq_s32(vaddq_s32(p0, p1));
++        }
++        for (int j = 0; j < QK_K / 128; ++j) {
++            const ggml_uint8x16x4_t low = ggml_vld1q_u8_x4(x[i].ql + j * 64);
++            const ggml_uint8x16x2_t high = ggml_vld1q_u8_x2(x[i].qh + j * 32);
++            const uint8x16_t h0 = vshlq_n_u8(vandq_u8(high.val[0], mask2), 4);
++            const uint8x16_t h1 = vshlq_n_u8(vandq_u8(high.val[1], mask2), 4);
++            const uint8x16_t h2 = vshlq_n_u8(vandq_u8(vshrq_n_u8(high.val[0], 2), mask2), 4);
++            const uint8x16_t h3 = vshlq_n_u8(vandq_u8(vshrq_n_u8(high.val[1], 2), mask2), 4);
++            const uint8x16_t h4 = vshlq_n_u8(vandq_u8(vshrq_n_u8(high.val[0], 4), mask2), 4);
++            const uint8x16_t h5 = vshlq_n_u8(vandq_u8(vshrq_n_u8(high.val[1], 4), mask2), 4);
++            const uint8x16_t h6 = vshlq_n_u8(vandq_u8(vshrq_n_u8(high.val[0], 6), mask2), 4);
++            const uint8x16_t h7 = vshlq_n_u8(vandq_u8(vshrq_n_u8(high.val[1], 6), mask2), 4);
++            const int8x16_t q6[8] = {
++                vreinterpretq_s8_u8(vorrq_u8(vandq_u8(low.val[0], mask), h0)),
++                vreinterpretq_s8_u8(vorrq_u8(vandq_u8(low.val[1], mask), h1)),
++                vreinterpretq_s8_u8(vorrq_u8(vandq_u8(low.val[2], mask), h2)),
++                vreinterpretq_s8_u8(vorrq_u8(vandq_u8(low.val[3], mask), h3)),
++                vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(low.val[0], 4), h4)),
++                vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(low.val[1], 4), h5)),
++                vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(low.val[2], 4), h6)),
++                vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(low.val[3], 4), h7)),
++            };
++            for (int c = 0; c < 4; ++c) {
++                const int8_t * q8 = y[c][i].qs + j * 128;
++                for (int k = 0; k < 8; ++k) {
++                    const int32x4_t p = ggml_vdotq_s32(zero, q6[k], vld1q_s8(q8 + k * 16));
++                    dots[c] += vaddvq_s32(p) * x[i].scales[8*j + k];
++                }
++            }
++        }
++        for (int c = 0; c < 4; ++c) {
++            sums[c] += scale * y[c][i].d * (dots[c] - 32 * offsets[c]);
++        }
++    }
++    memcpy(output, sums, sizeof(sums));
++}
++#endif
++
+ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+     const int qk = QK8_1;
+     const int nb = n / qk;
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 0b8d9fac..6b9b63b3 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1161,6 +1161,15 @@ void ggml_set_f32_nd(const struct ggml_tensor * tensor, int i0, int i1, int i2,
+ 
+ // ggml_compute_forward_mul_mat
+ 
++#if defined(GGML_OHOS_Q5_PREFILL_TILE) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
++extern void ggml_vec_dot_q5_0_q8_0_tile4(int n, float * output, const void * weights,
++                                        const void * inputs, size_t input_stride);
++#if !defined(__ARM_FEATURE_SVE)
++extern void ggml_vec_dot_q6_K_q8_K_tile4(int n, float * output, const void * weights,
++                                        const void * inputs, size_t input_stride);
++#endif
++#endif
++
+ static void ggml_compute_forward_mul_mat_one_chunk(
+     const struct ggml_compute_params * params,
+     struct ggml_tensor * dst,
+@@ -1208,7 +1217,43 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+     // 16 * 2, accounting for mmla kernels
+     float tmp[32];
+ 
+-    for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
++    int64_t first_col = ir1_start;
++#if defined(GGML_OHOS_Q5_PREFILL_TILE) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
++    // Limit this path to ordinary 2-D batched FFN projections. Keep the
++    // existing dispatch for Decode, tail columns and unsupported layouts.
++    void (*tile_dot)(int, float *, const void *, const void *, size_t) = NULL;
++    if (type == GGML_TYPE_Q5_0 && ne00 % 64 == 0 &&
++        (strstr(src0->name, ".ffn_up.weight") || strstr(src0->name, ".ffn_gate.weight"))) {
++        tile_dot = ggml_vec_dot_q5_0_q8_0_tile4;
++    }
++#if !defined(__ARM_FEATURE_SVE)
++    if (type == GGML_TYPE_Q6_K && strstr(src0->name, ".ffn_down.weight")) {
++        tile_dot = ggml_vec_dot_q6_K_q8_K_tile4;
++    }
++#endif
++    if (tile_dot && !params->use_ref && num_rows_per_vec_dot == 1 &&
++        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && nb0 == sizeof(float)) {
++        for (; first_col + 4 <= ir1_end; first_col += 4) {
++            const char * inputs = (const char *) wdata + first_col * src1_col_stride;
++            for (int64_t start_row = ir0_start; start_row < ir0_end; start_row += blck_0) {
++                const int64_t count = MIN(blck_0, ir0_end - start_row);
++                float tile[4][16];
++                for (int64_t r = 0; r < count; ++r) {
++                    float values[4];
++                    const char * weights = (const char *) src0->data + (start_row + r) * nb01;
++                    tile_dot(ne00, values, weights, inputs, src1_col_stride);
++                    for (int c = 0; c < 4; ++c) tile[c][r] = values[c];
++                }
++                for (int c = 0; c < 4; ++c) {
++                    char * output = (char *) dst->data + (first_col + c) * nb1 + start_row * nb0;
++                    memcpy(output, tile[c], count * sizeof(float));
++                }
++            }
++        }
++    }
++#endif
++
++    for (int64_t iir1 = first_col; iir1 < ir1_end; iir1 += blck_1) {
+         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
+                 const int64_t i13 = (ir1 / (ne12 * ne1));

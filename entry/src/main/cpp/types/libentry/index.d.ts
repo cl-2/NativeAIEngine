@@ -10,6 +10,7 @@ interface NativeLibModule {
   // 运行性能基准测试（内存 + Pipeline 压测），返回 JSON
   runBenchmark(): string;
   startStreamingTtsWithSpeed(text: string, modelDir: string, speed: number, callback: TtsCallback): void;
+  preloadTtsEngine(modelDir: string): void;
   setTtsNumThreads(numThreads: number): number;
   stopTts(): void;
   releaseTtsEngine(): boolean;
@@ -17,7 +18,8 @@ interface NativeLibModule {
   endTtsLifecycleLease(): void;
   ackTtsChunk(sampleCount: number, generation: number): void;
   startAssistant(asrModelDir: string, vadModelPath: string, kwsModelPath: string, callback: AsrCallback,
-    useSmallCtc?: boolean): void;
+    useParaformer?: boolean): void;
+  startAssistantAsync(asrModelDir: string, vadModelPath: string, useParaformer: boolean): Promise<void>;
   setPerfCallback(callback: PerfCallback): void;
   feedAudio(pcmData: ArrayBuffer): void;
   finishAsrUtterance(): boolean;
@@ -37,12 +39,16 @@ interface NativeLibModule {
   resetAsrStream(): void;
   // 本地 LLM（Qwen2.5-0.5B + ONNX Runtime）
   initLocalLlm(modelDir: string): boolean;
-  callLocalLlm(text: string, historyJson: string, onToken: (token: string) => void, onComplete: (text: string, success: boolean) => void): void;
+  callLocalLlm(text: string, historyJson: string, onToken: (token: string) => void,
+    onComplete: (text: string, success: boolean) => void, evaluation?: boolean, reuseEvaluationPrefix?: boolean): void;
   setLocalLlmDiagnosticTokens(tokens: number): number;
   isLocalLlmAvailable(modelDir?: string): boolean;
+  invalidateLocalLlmPrefix(): void;
   releaseLocalLlm(): void;
   getRuntimeMemorySnapshot(): string;
   runVoiceLogicRegression(): string;
+  runGoldenAsr(request: string): Promise<string>;
+  configureMnnDataset(configPath: string): boolean;
   // MindSpore Lite NDK smoke-test APIs. Results are JSON strings.
   initMindSporeModel(modelPath: string, threadCount?: number, enableFp16?: boolean,
     backend?: 'cpu' | 'nnrt' | 'auto', nnrtDeviceName?: string): string;

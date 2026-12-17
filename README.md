@@ -2,27 +2,35 @@
 
 面向 HarmonyOS 和 Android 的端侧 AI 语音助手。项目复用 C++ 推理与会话核心，接入实时语音识别、语音打断、本地 GGUF 和语音合成。两端分别在 nova 14 和红米 K70 上验证了离线语音对话。
 
-## 当前真机性能
+## 性能优化成果
 
-华为 nova 14（麒麟 8000、12 GB RAM），HarmonyOS `7.0.0.111`，Debug HAP，CPU 推理。使用 INT8 Paraformer、Qwen2.5-0.5B-Instruct Q4_K_M（1024 token 上下文）、Matcha + Vocos 16 kHz。2026-12-17 按统一协议完整测量并冻结基线。
+**测试设备**：华为 nova 14 · 麒麟 8000 · 12 GB RAM · CPU 推理。
 
-| 指标 | 当前结果 | 测试口径 |
-| --- | ---: | --- |
-| 开麦 / 识别器就绪 P50 | **147 ms / 2.58 s** | 重启进程、资源已安装，5 次；提前采音与模型加载分别计量 |
-| ASR 字错误率 / 解码 P50 | **3.15% / 242 ms** | 500 条冻结语音，Paraformer 预优化 ONNX |
-| GGUF 热态 TTFT P50 / P95 | **1.355 / 1.375 s** | 128 输入 token、无前缀复用，3 次预热、30 次计时 |
-| GGUF Prefill / Decode 吞吐 | **94.8 / 35.4 token/s** | 同上，正常贪心回复 |
-| GGUF 长负载 Prefill / Decode | **79.4 / 30.2 token/s** | 768 输入 + 256 固定输出，3 次计时 |
-| GGUF 追问 TTFT P50 | **300 ms** | KV 前缀复用，2 对 AB/BA 追问，配对输出 10/10 一致 |
-| GGUF 模型文件 / 采样峰值 PSS | **379.4 / 511.4 MiB** | 独立文本内存轮（128/768 输入） |
-| TTS 初始化 / 热态首段 PCM | **3.30 s / 676 ms** | Matcha 固定文本，1 次冷态、3 次热态 |
-| TTS 热态 RTF P50 | **0.098** | 同一固定文本，独立 TTS 合成播放 |
-| 文本提交至首段 PCM P50 | **4.00 s** | 3 次真实长回复，含 GGUF 冷加载 |
-| 完整语音栈采样峰值 PSS | **1263.5 MiB** | 单独的真实长回复内存轮 |
+### 历史基线与当前指标
 
-固定意图独立评估（400 条）准确率 **85.0%**、完全匹配率 **74.75%**、处理 P50 **1 ms**。开放对话采用 GGUF。可选 MNN CPU 评估后端使用 Qwen2.5-0.5B HQQ INT4，在 nova 14 CPU 4 线程、128 输入 token 的独立热态测试中，TTFT P50 / P95 达到 **561 / 574 ms**（30 次，2026-12-13）。[运行时基线与同场景对照](performance-records/2026-12-13-nova14-runtime-baseline.md)。
+| 核心指标 | 优化前基线 | 当前实测 | 变化 |
+| --- | ---: | ---: | ---: |
+| 冷开麦就绪 | 9.58s | **0.147s** | **↓ 98.5%** |
+| ASR 字错误率（CER） | 4.43% | **3.15%** | **↓ 28.9%**（1.28pp） |
+| ASR 解码 P50 | 785ms | **242ms** | **↓ 69.2%** |
+| GGUF 热态 TTFT P50（128 token） | 1.809s | **1.355s** | **↓ 25.1%** |
+| MNN INT4 热态 TTFT P50（128 token，独立评估） | 1.850s | **0.561s** | **↓ 69.7%** |
+| GGUF Prefill（128 token） | 71.0 token/s | **94.8 token/s** | **↑ 33.5%** |
+| GGUF Prefill（768 token）* | 66.7 token/s | **79.4 token/s** | **↑ 19.0%** |
+| GGUF Decode（256 token）* | 31.5 token/s | 30.2 token/s | ↓ 4.1% |
+| 固定意图准确率 | 53.0% | **85.0%** | **↑ 32pp** |
+| TTS 热态首段 PCM 延迟* | 4.645s | **0.676s** | **↓ 85.4%** |
+| TTS 热态 RTF* | 1.323 | **0.098** | **↓ 92.6%** |
 
-[标准真机回归口径](performance-records/standard-test-protocol.md) · [本次冻结基线](performance-records/2026-12-17-nova14-standard-baseline.md) · [历史性能优化记录](performance-records/README.md)
+MNN 的独立 CPU 对照为同日、4 线程、128 输入 token、30 次热态测试，P95 为 574ms。带 * 的指标来自不同历史负载或运行条件，作为趋势参考。
+
+### 优化取舍
+
+- **ASR**：并行开麦后约 147ms 即可采音，但识别器就绪仍需 2.58s，PCM 缓冲上限约 480 KB；预优化模型额外占用约 216 MiB 存储。
+- **LLM**：MNN 的固定意图完全匹配率从 44.50% 降至 21.50%，因此保留为独立评估后端，开放对话继续使用 GGUF。FFN Down 权重重排使 PSS 增加约 69 MiB，并出现输出变化，最终撤回该方案。
+- **TTS**：Matcha 冷态初始化约 3.30s；双模型对照包相比原 VITS 包增加约 142 MiB。
+
+完整指标、选型过程和复测方法见 [性能优化记录](performance-records/README.md)。
 
 ## 已实现能力
 
@@ -184,7 +192,7 @@ python scripts/download_models.py --matcha-dir .local/models/matcha-icefall-zh-e
 
 重新构建 HAP 后，应用会在 Matcha 配套文件安装成功时优先使用它，否则继续使用 VITS。两套模型同包用于对照，当前增加约 142 MiB 安装包体积。
 
-当前 Paraformer 性能配置需要在调试设备沙箱准备 `models/asr/paraformer/model.int8.onnx`、`tokens.txt` 和真机预优化的 `model.optimized.onnx`。以冻结数据集运行 `python scripts/device_dataset_eval.py --suite asr --asr-model paraformer-preopt` 可完成模型部署及预优化回归；基础安装包提供原 Zipformer ASR。具体准备与数据口径见 [语音优化记录](performance-records/2026-12-15-nova14-asr-intent-optimization.md)。
+当前 Paraformer 性能配置需要在调试设备沙箱准备 `models/asr/paraformer/model.int8.onnx`、`tokens.txt` 和真机预优化的 `model.optimized.onnx`。以冻结数据集运行 `python scripts/device_dataset_eval.py --suite asr --asr-model paraformer-preopt` 可完成模型部署及预优化回归；基础安装包提供原 Zipformer ASR。详细模型准备步骤见前面的性能优化记录。
 
 ### HarmonyOS 构建
 
@@ -222,7 +230,7 @@ python scripts/download_models.py
 python scripts/device_performance_eval.py
 ```
 
-已构建最新签名 HAP 时可加 `--skip-build`。测试条件、采集公式和基线管理见 [标准真机回归口径](performance-records/standard-test-protocol.md)。
+已构建最新签名 HAP 时可加 `--skip-build`。测试条件、采集公式和基线管理见前面的性能优化记录。
 
 HarmonyOS 开发者面板提供确定性语音回归和真实 GGUF 回归。前者使用合成事件验证正常对话、打断、静音和状态恢复，后者调用本机模型检查请求隔离、结束回调和重复回复。真机声学验证覆盖连续对话、播放中插话和播报结束后恢复监听。
 
